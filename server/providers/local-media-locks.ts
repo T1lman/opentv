@@ -26,6 +26,41 @@ export type CrossProcessLockOptions = {
 };
 
 let sqliteModulePromise: Promise<typeof import('node:sqlite')> | undefined;
+let inProcessGate: Promise<void> = Promise.resolve();
+
+async function withInProcessLockSlot<T>(deadline: number, work: () => Promise<T>): Promise<T> {
+  const prev = inProcessGate;
+  const next = Promise.withResolvers<void>();
+  inProcessGate = next.promise;
+  let acquired = false;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw busyError();
+    }
+    const timeout = new Promise<'timeout'>(resolve => {
+      timer = setTimeout(() => resolve('timeout'), remaining);
+      timer.unref?.();
+    });
+    const outcome = await Promise.race([
+      prev.then(() => 'acquired' as const),
+      timeout,
+    ]);
+    if (outcome === 'timeout') {
+      throw busyError();
+    }
+    acquired = true;
+    return await work();
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (acquired) {
+      next.resolve();
+    } else {
+      void prev.finally(() => next.resolve());
+    }
+  }
+}
 
 function loadSqlite() {
   return sqliteModulePromise ??= import('node:sqlite');
@@ -79,7 +114,7 @@ async function acquireIpcLock(address: string, deadline: number): Promise<Releas
         await delay(LOCK_POLL_MS);
         continue;
       }
-      if (['EACCES', 'EPERM', 'EAFNOSUPPORT', 'ENOSYS', 'EINVAL'].includes(code)) return undefined;
+      if (['EACCES', 'EPERM', 'EAFNOSUPPORT', 'ENOSYS', 'EINVAL', 'EMFILE', 'ENFILE'].includes(code)) return undefined;
       throw error;
     }
   }
@@ -214,28 +249,37 @@ export async function withCrossProcessMediaLocks<T>(
 ): Promise<T> {
   const sorted = [...new Set(keys)].sort();
   if (!sorted.length) return work();
-  const held: ReleaseLock[] = [];
-  let sqliteDir: string | undefined;
-  const preferIpc = options?.backend !== 'sqlite';
-  const allowSqlite = options?.backend !== 'ipc';
-  try {
-    for (const key of sorted) {
-      let release: ReleaseLock | undefined;
+  return withInProcessLockSlot(deadline, async () => {
+    const held: ReleaseLock[] = [];
+    const preferIpc = options?.backend !== 'sqlite';
+    const allowSqlite = options?.backend !== 'ipc';
+    try {
+      let useSqlite = !preferIpc;
       if (preferIpc) {
-        const address = ipcLockAddress(key);
-        if (address) release = await acquireIpcLock(address, deadline);
+        for (const key of sorted) {
+          const address = ipcLockAddress(key);
+          const release = address ? await acquireIpcLock(address, deadline) : undefined;
+          if (!release) {
+            // Release partial IPC sockets before falling back to the single-FD SQLite lock.
+            for (const releaseHeld of held.reverse()) await releaseHeld();
+            held.length = 0;
+            useSqlite = true;
+            break;
+          }
+          held.push(release);
+        }
       }
-      if (!release && allowSqlite) {
-        sqliteDir ??= await resolveSqliteLockDir(options?.lockDir);
-        release = await acquireSqliteLock(key, sqliteDir, deadline);
+      if (useSqlite) {
+        if (!allowSqlite) {
+          throw Object.assign(new Error('No cross-process media lock backend is available.'), { code: 'ENOSYS' });
+        }
+        const sqliteDir = await resolveSqliteLockDir(options?.lockDir);
+        const release = await acquireSqliteLock('media-saves', sqliteDir, deadline);
+        held.push(release);
       }
-      if (!release) {
-        throw Object.assign(new Error('No cross-process media lock backend is available.'), { code: 'ENOSYS' });
-      }
-      held.push(release);
+      return await work();
+    } finally {
+      for (const release of held.reverse()) await release();
     }
-    return await work();
-  } finally {
-    for (const release of held.reverse()) await release();
-  }
+  });
 }

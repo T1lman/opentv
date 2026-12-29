@@ -501,3 +501,50 @@ for (const backend of ['ipc', 'sqlite'] as const) {
     assert.equal(entered, true);
   });
 }
+
+test('16 concurrent two-file saves succeed under ulimit -n 64', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'media fd-limit-')));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const childScript = `
+    import assert from 'node:assert/strict';
+    import { readFile, writeFile } from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { saveLocalMedia } from './server/providers/local-media-save.ts';
+    import { makeValidPng } from './tests/fixtures/media.ts';
+
+    const dir = process.argv[1];
+    const batches = Array.from({ length: 16 }, (_, i) => ({
+      target: join(dir, 'batch-' + i + '.png'),
+      second: join(dir, 'batch-' + i + '-2.png'),
+      result: {
+        modelId: 'local',
+        providerId: 'local',
+        outputs: [
+          { buffer: makeValidPng(i * 2 + 1), mimeType: 'image/png' },
+          { buffer: makeValidPng(i * 2 + 2), mimeType: 'image/png' },
+        ],
+      },
+    }));
+
+    // Seed pre-existing files so publish() performs backups and updates under tight FD pressure.
+    const original = makeValidPng(0);
+    await Promise.all(batches.flatMap(b => [writeFile(b.target, original), writeFile(b.second, original)]));
+
+    await Promise.all(batches.map(b => saveLocalMedia(b.result, b.target)));
+
+    for (const b of batches) {
+      assert.deepEqual(await readFile(b.target), b.result.outputs[0].buffer);
+      assert.deepEqual(await readFile(b.second), b.result.outputs[1].buffer);
+    }
+  `;
+  const run = promisify(execFile);
+  await run('sh', [
+    '-c',
+    'ulimit -n 64 && exec "$0" --experimental-strip-types --input-type=module -e "$1" "$2"',
+    process.execPath,
+    childScript,
+    dir,
+  ], { timeout: 30_000 });
+});
