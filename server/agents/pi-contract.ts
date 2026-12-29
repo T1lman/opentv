@@ -59,6 +59,7 @@ export interface AgentModelInfo {
   maxTokens?: number;
   maxTokensField?: 'max_tokens' | 'max_completion_tokens';
   reasoning: boolean;
+  supportsReasoningEffort?: boolean;
   input: Array<'text' | 'image'>;
   isDefault: boolean;
 }

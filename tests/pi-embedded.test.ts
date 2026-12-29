@@ -815,6 +815,7 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
       const routes: string[] = [];
       const models: string[] = [];
       const limits: Array<[number | undefined, number | undefined]> = [];
+      const efforts: Array<unknown> = [];
       const apiKey = keyless ? undefined : 'fixture-' + id;
       let matches = true;
       const server = httpServer(async (req, res) => {
@@ -824,6 +825,7 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
           res.setHeader('Content-Type', 'application/json');
           const data = ids.map((id) => ({ id, model: id, type: 'text',
             ...(id === 'reasoner' && { context_length: 64000, max_completion_tokens: 12000, supports_reasoning: true }),
+            ...(id === 'reasoner-effort' && { context_length: 64000, max_completion_tokens: 12000, supports_reasoning: true, supports_reasoning_effort: true }),
             ...(id === 'configured' && { max_completion_tokens: 10000 }),
             ...(id === 'silent' && { max_completion_tokens: -1, max_tokens: '9000' }),
             ...(id === 'legacy' && { max_tokens: 6000 }),
@@ -833,9 +835,16 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
         if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
         let raw = '';
         for await (const chunk of req) raw += chunk;
-        const { model, max_tokens, max_completion_tokens } = JSON.parse(raw);
+        const body = JSON.parse(raw);
+        const { model, max_tokens, max_completion_tokens } = body;
         limits.push([max_completion_tokens, max_tokens]);
         models.push(model);
+        if (model === 'reasoner' && 'reasoning_effort' in body) {
+          return res.writeHead(400).end('reasoning_effort is not supported');
+        }
+        if (model === 'reasoner-effort') {
+          efforts.push(body.reasoning_effort);
+        }
         if (model === 'no-credit') return res.writeHead(402).end('private response');
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         if (model.startsWith('eof-') && models.indexOf(model) === models.length - 1) {
@@ -879,7 +888,7 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
           modality: 'text', costTier: 'standard', categories: ['LLM'], defaultParams: { max_tokens: 7500 },
         }] }),
       });
-      return { routes, models, limits, authorized: () => matches };
+      return { routes, models, limits, efforts, authorized: () => matches };
     }
 
     const send = async (modelId: string, expected: string) => {
@@ -919,9 +928,9 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
       });
     });
     await t.test('compatible streams explain empty turns only with evidence of exhaustion', async t => {
-      const ids = ['spent', 'silent', 'below', 'length', 'length-details', 'visible', 'reasoner', 'legacy', 'configured'];
+      const ids = ['spent', 'silent', 'below', 'length', 'length-details', 'visible', 'reasoner', 'reasoner-effort', 'legacy', 'configured'];
       const limits: Record<string, [number | undefined, number | undefined]> = {
-        reasoner: [12000, undefined], legacy: [undefined, 6000], configured: [undefined, 7500],
+        reasoner: [12000, undefined], 'reasoner-effort': [12000, undefined], legacy: [undefined, 6000], configured: [undefined, 7500],
       };
       const proxy = await provider('openai-compatible', ids, 'proxy');
       for (const id of ids) await t.test(id, async () => {
@@ -942,6 +951,7 @@ test('embedded OpenDesign TV agent with loopback Link', { timeout: 45000 }, asyn
         else assert.equal(answer, id === 'visible' ? 'answer' : 'openai-compatible');
       });
       assert.deepEqual(proxy.models, ids);
+      assert.equal(typeof proxy.efforts[0], 'string');
     });
     await t.test('OPEND-7132: reselecting a disabled text provider starts a separate conversation', async t => {
       const custom = await provider('openai-compatible', ['private-text'], 'studio');

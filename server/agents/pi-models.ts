@@ -72,12 +72,19 @@ export function createVelaModelSource(profile = getAgentLinkProfile(), catalogLo
   };
 }
 
+function isKnownReasoningEffortProvider(providerId: string, baseUrl: string): boolean {
+  if (['openai', 'openrouter', 'gemini', 'atlascloud'].includes(providerId)) return true;
+  const host = URL.parse(baseUrl)?.hostname.toLowerCase();
+  return host === 'api.openai.com' || host === 'openrouter.ai';
+}
+
 async function compatibleSources(providers: ProviderService): Promise<AgentModelSource[]> {
   const configs = await providers.listProviders();
   return configs.filter((p) => p.enabled &&
     ((p.kind === 'atlascloud' && p.hasApiKey) || (p.kind === 'openai-compatible' && p.baseUrl && (p.hasApiKey || !KEY_REQUIRED_PRESETS.has(p.id)))))
     .map((p) => {
       const base = p.baseUrl || DEFAULT_ATLASCLOUD_BASE_URL;
+      const defaultReasoningEffort = p.kind === 'openai-compatible' && !isKnownReasoningEffortProvider(p.id, base) ? false : undefined;
       return {
         id: 'opentv-byok-' + p.id,
         providerId: p.id,
@@ -91,6 +98,7 @@ async function compatibleSources(providers: ProviderService): Promise<AgentModel
                 context_length: caps?.contextWindow, max_completion_tokens: caps?.maxTokens,
                 supports_reasoning: caps?.supportsReasoning,
               }),
+              supportsReasoningEffort: caps?.supportsReasoningEffort ?? defaultReasoningEffort,
               maxTokensField: caps?.maxTokensField,
             };
           });

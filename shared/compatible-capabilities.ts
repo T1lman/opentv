@@ -132,6 +132,11 @@ export function readCompatibleDeclaration(value: unknown): CompatibleModelDeclar
     ...(textLimit(row) ?? textLimit(caps)),
     contextWindow: limit(row.context_length) || limit(caps.context_length) || undefined,
     supportsReasoning: flag(row.supports_reasoning, caps.supports_reasoning),
+    supportsReasoningEffort: flag(
+      row.supports_reasoning_effort,
+      caps.supports_reasoning_effort,
+      Array.isArray(row.supported_parameters) && row.supported_parameters.includes('reasoning_effort') ? true : undefined,
+    ),
     protocol: compatibleProtocols.find(name => name === protocol),
     modality: modality(row.modality) ?? modality(row.type) ?? modality(row.task) ?? output,
     audioTask: task,
@@ -186,6 +191,7 @@ export function mergeCatalogClaims(key: string, existing: CompatibleModelDeclara
   }
   prior.contextWindow = compatibleInputLimit(prior.contextWindow, declaration.contextWindow);
   prior.supportsReasoning = flag(prior.supportsReasoning, declaration.supportsReasoning);
+  prior.supportsReasoningEffort = flag(prior.supportsReasoningEffort, declaration.supportsReasoningEffort);
   if ([prior.protocol, declaration.protocol].includes('sync-lipsync') &&
       [prior, declaration].some(d => (d.protocol && d.protocol !== 'sync-lipsync') ||
         (d.modality && d.modality !== 'video') || d.supportedModes?.every(mode => canonicalizeVideoMode(mode) !== 'lipsync'))) {
@@ -277,6 +283,7 @@ function mergeDeclaration(manual?: ModelDescriptor, row?: CompatibleModelDeclara
       (field === 'max_tokens' || field === 'max_completion_tokens' ? field : row?.maxTokensField),
     contextWindow: compatibleInputLimit(limit(declared?.contextWindow) || undefined, row?.contextWindow),
     supportsReasoning: flag(declared?.supportsReasoning) ?? row?.supportsReasoning,
+    supportsReasoningEffort: flag(declared?.supportsReasoningEffort) ?? row?.supportsReasoningEffort,
     protocol: declared?.protocol ?? row?.protocol,
     upscaleRange: row?.upscaleRange,
     modality: manual?.modality ?? row?.modality,
