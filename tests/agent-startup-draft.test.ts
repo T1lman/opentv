@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  adoptAllPendingDrafts,
   adoptPendingDraft,
   PENDING_DRAFT_SCOPE,
   resolveComposerScope,
+  updateDraftField,
 } from '../web/src/components/agent/useCanvasDraftField.ts';
 
 test('resolveComposerScope uses pending only while account status is unloaded without owner', () => {
@@ -56,4 +58,67 @@ test('adoptPendingDraft preserves existing draft when no startup edit occurred a
   const afterSignIn = adoptPendingDraft(localOnly, signedIn, suffix);
   assert.equal(afterSignIn[signedIn + suffix], undefined);
   assert.equal(afterSignIn['local' + suffix], 'local secret');
+});
+
+test('adoptAllPendingDrafts binds inactive startup drafts to the first resolved account', () => {
+  const conv1 = ':proj:c1:s1';
+  const conv2 = ':proj:c2:s2';
+  const accountA = '["user-a","ws-a"]';
+  const accountB = '["user-b","ws-b"]';
+
+  // User types in conv1 before account A resolves, then switches to conv2.
+  const startup = {
+    [PENDING_DRAFT_SCOPE + conv1]: 'A unsent draft',
+    [PENDING_DRAFT_SCOPE + conv2]: 'A second draft',
+  };
+  const boundToA = adoptAllPendingDrafts(startup, accountA);
+  assert.equal(boundToA[accountA + conv1], 'A unsent draft');
+  assert.equal(boundToA[accountA + conv2], 'A second draft');
+  assert.equal(Object.hasOwn(boundToA, PENDING_DRAFT_SCOPE + conv1), false);
+  assert.equal(Object.hasOwn(boundToA, PENDING_DRAFT_SCOPE + conv2), false);
+
+  // Switching to account B must expose none of A's drafts.
+  const underB = adoptAllPendingDrafts(boundToA, accountB);
+  assert.equal(underB[accountB + conv1], undefined);
+  assert.equal(underB[accountB + conv2], undefined);
+  // Returning to A restores conv1's draft.
+  assert.equal(underB[accountA + conv1], 'A unsent draft');
+});
+
+test('captured pending-scope updaters redirect to resolved scope for delayed clears and late uploads', () => {
+  const suffix = ':proj:c1:s1';
+  const sent = 'first message';
+  let fields: Record<string, string> = { [PENDING_DRAFT_SCOPE + suffix]: 'second message' };
+
+  // Delayed clear captured during startup runs after resolving to 'local': must preserve second message.
+  fields = updateDraftField(
+    fields,
+    PENDING_DRAFT_SCOPE,
+    suffix,
+    '',
+    (prev) => (prev === sent ? '' : prev),
+    'local',
+  );
+  assert.equal(fields['local' + suffix], 'second message');
+  assert.equal(Object.hasOwn(fields, PENDING_DRAFT_SCOPE + suffix), false);
+
+  // Late attachment upload captured under 'pending' merges into the live resolved attachments array.
+  let attachments: Record<string, Array<{ relativePath: string }>> = {
+    local_other: [],
+    [PENDING_DRAFT_SCOPE + suffix]: [{ relativePath: 'first.png' }],
+  };
+  attachments = adoptAllPendingDrafts(attachments, 'local');
+  attachments = updateDraftField(
+    attachments,
+    PENDING_DRAFT_SCOPE,
+    suffix,
+    [],
+    (prev) => [...prev, { relativePath: 'second.png' }],
+    'local',
+  );
+  assert.deepEqual(attachments['local' + suffix], [
+    { relativePath: 'first.png' },
+    { relativePath: 'second.png' },
+  ]);
+  assert.equal(Object.hasOwn(attachments, PENDING_DRAFT_SCOPE + suffix), false);
 });
