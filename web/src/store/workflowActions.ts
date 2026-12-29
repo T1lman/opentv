@@ -732,7 +732,7 @@ export async function cancelJob(
     } else if (task) {
       get().pushToast(copy.stoppedToast(task.workspaceId || copy.original), 'warning');
       void get().refreshProjects();
-    } else if (res.job?.dispatched || (!wasQueued && cancelledJob.message && /charges may still apply|仍可能扣费/i.test(cancelledJob.message))) {
+    } else if (res.job?.dispatched) {
       get().pushToast(copy.stopped, 'warning');
       void get().refreshProjects();
     } else {

@@ -469,3 +469,42 @@ test('cancelling an image workflow before dispatch or after onDispatchRejected p
   release.resolve();
   await wf;
 });
+
+test('cancelling a local-only generation keeps job and workflow exempt from charge warnings', async t => {
+  const { executor, ids, providers, store } = await fixture(t, 'video', 1);
+  await store.updateNode(...ids, 'shot', { data: { model: 'local/minimax-h3-ncnn', providerId: 'local-video' } });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  providers.generateVideo = async input => {
+    await input.beforeDispatch?.();
+    entered.resolve();
+    await release.promise;
+    throw new Error('aborted');
+  };
+  let wfId = '';
+  const wf = assert.rejects(
+    executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
+  );
+  await entered.promise;
+  const child = executor.listJobs(ids[0]).find(j => j.workflowJobId === wfId);
+  assert.ok(child);
+  assert.equal(child.dispatched, undefined);
+  assert.equal(executor.cancelJob(wfId), true);
+  const wfJob = executor.getJob(wfId)!;
+  assert.equal(wfJob.dispatched, undefined);
+  assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 0);
+  assert.equal(wfJob.message, '已取消');
+  release.resolve();
+  await wf;
+});
+
+test('mixed workflow prefers active videoDispatch workspace over generic dispatched image child', async () => {
+  const { summarizeWorkflowCancellation } = await import('../server/workflows/cancellation.ts');
+  const base = { projectId: 'p', canvasId: 'c', kind: 'node' as const, progress: 0, startedAt: '2026-01-01T00:00:00Z', status: 'running' as const };
+  const summary = summarizeWorkflowCancellation([
+    { ...base, id: 'img-1', dispatched: true },
+    { ...base, id: 'vid-1', dispatched: true, videoDispatch: { status: 'submitting', workspaceId: 'ws-alpha' } },
+  ]);
+  assert.equal(summary.stoppedDispatched, 2);
+  assert.equal(summary.video?.videoDispatch?.workspaceId, 'ws-alpha');
+});

@@ -14,6 +14,7 @@ import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs
 import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
+import { isJobDispatched, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
 import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
@@ -331,16 +332,7 @@ function parseShotsFromLlm(raw: string, shot: string): {
 
 export { NodeValidationError };
 export class CancelledNodeRun extends Error {}
-
-function isJobDispatched(job?: WorkflowJob): boolean {
-  return Boolean(job?.dispatched || job?.videoDispatch || job?.videoTask);
-}
-
-function cancellationMessage(job?: WorkflowJob) {
-  return isJobDispatched(job)
-    ? '仅停止本地等待，仍可能扣费 / Stopped locally. Charges may still apply.'
-    : '已取消';
-}
+const cancellationMessage = (job?: WorkflowJob) => isJobDispatched(job) ? '仅停止本地等待，仍可能扣费 / Stopped locally. Charges may still apply.' : '已取消';
 
 export interface JobRetention { ttlMs?: number; maxFinished?: number }
 
@@ -465,31 +457,11 @@ export class WorkflowExecutor {
     if (!job || job.cancellable === false || (job.status !== 'queued' && job.status !== 'running')) {
       return false;
     }
-    const workflowChildren = job.kind === 'workflow'
-      ? [...this.jobs.values()].filter(child => child.workflowJobId === jobId)
-      : [];
-    const activeChildren = workflowChildren.filter(child => !child.finishedAt);
-    const activeDispatched = activeChildren.filter(isJobDispatched);
-    const cancelledDispatched = workflowChildren.filter(
-      child => child.status === 'cancelled' && isJobDispatched(child),
-    );
-    const cancelledDispatchedIds = new Set<string>(this.cancelledDispatchedChildren.get(jobId));
-    for (const child of cancelledDispatched) cancelledDispatchedIds.add(child.id);
-    const stoppedDispatchedCount = job.kind === 'workflow'
-      ? new Set([...activeDispatched.map(child => child.id), ...cancelledDispatchedIds]).size
-      : 0;
-    const queuedChildren = activeChildren.filter(child => child.status === 'queued' && !isJobDispatched(child));
-    const video = job.kind === 'workflow'
-      ? (activeDispatched.find(child => child.videoTask) ?? activeDispatched[0] ?? cancelledDispatched.find(child => child.videoTask) ?? cancelledDispatched[0])
-      : job;
-    if (job.kind !== 'workflow' && job.workflowJobId && isJobDispatched(job)) {
-      let set = this.cancelledDispatchedChildren.get(job.workflowJobId);
-      if (!set) {
-        set = new Set<string>();
-        this.cancelledDispatchedChildren.set(job.workflowJobId, set);
-      }
-      set.add(job.id);
-    }
+    const workflowChildren = job.kind === 'workflow' ? [...this.jobs.values()].filter(child => child.workflowJobId === jobId) : [];
+    const summary = summarizeWorkflowCancellation(workflowChildren, this.cancelledDispatchedChildren.get(jobId));
+    const { activeChildren } = summary;
+    const video = job.kind === 'workflow' ? summary.video : job;
+    recordCancelledDispatched(this.cancelledDispatchedChildren, job);
     this.cancelledJobs.add(jobId);
     const controller = this.abortControllers.get(jobId);
     if (controller && !controller.signal.aborted) {
@@ -513,18 +485,8 @@ export class WorkflowExecutor {
       queueReason: undefined,
       videoTask: video?.videoTask,
       videoDispatch: video?.videoDispatch && { ...video.videoDispatch, status: 'stopped' },
-      ...(job.kind === 'workflow'
-        ? {
-            dispatched: stoppedDispatchedCount > 0 || undefined,
-            cancelledSummary: {
-              cancelledQueued: queuedChildren.length,
-              stoppedDispatched: stoppedDispatchedCount,
-            },
-          }
-        : {}),
-      message: job.kind === 'workflow'
-        ? (stoppedDispatchedCount > 0 ? cancellationMessage({ ...job, dispatched: true }) : cancellationMessage())
-        : cancellationMessage(job),
+      ...(job.kind === 'workflow' ? { dispatched: summary.stoppedDispatched > 0 || undefined, cancelledSummary: { cancelledQueued: summary.cancelledQueued, stoppedDispatched: summary.stoppedDispatched } } : {}),
+      message: job.kind === 'workflow' ? cancellationMessage(summary.stoppedDispatched > 0 ? { ...job, dispatched: true } : undefined) : cancellationMessage(job),
     };
     this.jobs.set(jobId, updated);
     emitEvent({
@@ -2118,11 +2080,8 @@ export class WorkflowExecutor {
       // for adaptation reviews only, as BYOK can run without a workspace.
       await checkCurrent();
       dispatched = true;
-      job = this.upsertJob({
-        ...job,
-        dispatched: true,
-        ...(submission ? { videoDispatch: { status: 'submitting', ...submission } } : {}),
-      });
+      const isLocalOnly = !submission && Boolean(usedModel?.startsWith('local/') || usedProviderId === 'local-video');
+      if (!isLocalOnly) job = this.upsertJob({ ...job, dispatched: true, ...(submission ? { videoDispatch: { status: 'submitting', ...submission } } : {}) });
     };
     const checkCancellation = () => {
       if (controller.signal.aborted || this.cancelledJobs.has(jobId)) throw new Error('Job cancelled');
@@ -2627,11 +2586,7 @@ export class WorkflowExecutor {
             onDispatchRejected: () => {
               dispatched = false;
               if (job.videoDispatch || (job.dispatched && !job.videoTask)) {
-                job = this.upsertJob({
-                  ...job,
-                  ...(!job.videoTask ? { dispatched: undefined } : {}),
-                  ...(job.videoDispatch ? { videoDispatch: undefined } : {}),
-                });
+                job = this.upsertJob({ ...job, ...(!job.videoTask ? { dispatched: undefined } : {}), ...(job.videoDispatch ? { videoDispatch: undefined } : {}) });
               }
             },
             onTerminalError: options.onTerminalError,
@@ -2787,13 +2742,7 @@ export class WorkflowExecutor {
               ...(videoOrder.batch && { take: { ...videoOrder.take, outputAssets: batchRefs, outputMetadataSource: videoMetadataSource } }) });
             priorVideoTake ||= Boolean(videoOrder.batch);
             videoOrder = undefined;
-            job = this.upsertJob({
-              ...job,
-              dispatched: undefined,
-              videoDispatch: undefined,
-              videoTask: undefined,
-              runningStartedAt: undefined,
-            });
+            job = this.upsertJob({ ...job, dispatched: undefined, videoDispatch: undefined, videoTask: undefined, runningStartedAt: undefined });
           } else if (!videoOrder && batchCount > 1 && (batchIdx < batchCount - 1 || controller.signal.aborted) && batchRefs.length > 0) {
             await saveBatchTake({
               ...(aspectRatio !== undefined ? { aspectRatio } : {}),
