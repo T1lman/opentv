@@ -1,4 +1,20 @@
 import type { WorkflowJob } from '../../shared/types.ts';
+import { localH3Model } from '../providers/local-video-models.ts';
+
+export function isLocalOnlyDispatch(
+  usedModel?: string,
+  usedProviderId?: string,
+  hasSubmission = false,
+): boolean {
+  if (hasSubmission) return false;
+  if (usedProviderId === 'local-video' || usedProviderId === 'local-minimax-h3') {
+    return true;
+  }
+  const model = usedModel?.trim().toLowerCase();
+  if (!model) return false;
+  if (usedProviderId) return false;
+  return model.startsWith('local/') || Boolean(localH3Model(model));
+}
 
 export function isJobDispatched(job?: WorkflowJob): boolean {
   return Boolean(job?.dispatched || job?.videoDispatch || job?.videoTask);

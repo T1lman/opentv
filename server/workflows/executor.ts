@@ -14,7 +14,7 @@ import { imageOrigin, plannedInputPaths, resolveEditInputs, type ImageEditInputs
 import { toAssetRef } from '../projects/asset-paths.ts';
 import { GenerationTrace, generationStep } from '../generation-tracking.ts';
 import { markAssetAccessFailure } from '../media/asset-access.ts';
-import { isJobDispatched, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
+import { isJobDispatched, isLocalOnlyDispatch, recordCancelledDispatched, summarizeWorkflowCancellation } from './cancellation.ts';
 import { localizeTemplateInputs } from './template-inputs.ts';
 import { isOpenDesignVideoTake } from '../../shared/video-take.ts';
 import { BRAND } from '../../shared/brand.ts';
@@ -2080,7 +2080,7 @@ export class WorkflowExecutor {
       // for adaptation reviews only, as BYOK can run without a workspace.
       await checkCurrent();
       dispatched = true;
-      const isLocalOnly = !submission && Boolean(usedModel?.startsWith('local/') || usedProviderId === 'local-video');
+      const isLocalOnly = isLocalOnlyDispatch(usedModel, usedProviderId, Boolean(submission));
       if (!isLocalOnly) job = this.upsertJob({ ...job, dispatched: true, ...(submission ? { videoDispatch: { status: 'submitting', ...submission } } : {}) });
     };
     const checkCancellation = () => {

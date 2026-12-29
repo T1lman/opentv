@@ -471,31 +471,55 @@ test('cancelling an image workflow before dispatch or after onDispatchRejected p
 });
 
 test('cancelling a local-only generation keeps job and workflow exempt from charge warnings', async t => {
-  const { executor, ids, providers, store } = await fixture(t, 'video', 1);
-  await store.updateNode(...ids, 'shot', { data: { model: 'local/minimax-h3-ncnn', providerId: 'local-video' } });
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  providers.generateVideo = async input => {
-    await input.beforeDispatch?.();
-    entered.resolve();
-    await release.promise;
-    throw new Error('aborted');
-  };
-  let wfId = '';
-  const wf = assert.rejects(
-    executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
-  );
-  await entered.promise;
-  const child = executor.listJobs(ids[0]).find(j => j.workflowJobId === wfId);
-  assert.ok(child);
-  assert.equal(child.dispatched, undefined);
-  assert.equal(executor.cancelJob(wfId), true);
-  const wfJob = executor.getJob(wfId)!;
-  assert.equal(wfJob.dispatched, undefined);
-  assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 0);
-  assert.equal(wfJob.message, '已取消');
-  release.resolve();
-  await wf;
+  const cases: Array<{ model?: string; providerId?: string }> = [
+    { model: 'local/minimax-h3-ncnn', providerId: 'local-video' },
+    { model: 'local-h3', providerId: 'local-minimax-h3' },
+    { model: 'minimax-h3-local', providerId: 'local-minimax-h3' },
+    { model: 'LOCAL-H3', providerId: 'local-minimax-h3' },
+    { model: undefined, providerId: 'local-minimax-h3' },
+  ];
+  for (const data of cases) {
+    const { executor, ids, providers, store } = await fixture(t, 'video', 1);
+    await store.updateNode(...ids, 'shot', { data });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    providers.generateVideo = async input => {
+      await input.beforeDispatch?.();
+      entered.resolve();
+      await release.promise;
+      throw new Error('aborted');
+    };
+    let wfId = '';
+    const wf = assert.rejects(
+      executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
+    );
+    await entered.promise;
+    const child = executor.listJobs(ids[0]).find(j => j.workflowJobId === wfId);
+    assert.ok(child);
+    assert.equal(child.dispatched, undefined);
+    // Cancel child job first, then cancel its workflow.
+    assert.equal(executor.cancelJob(child.id), true);
+    assert.equal(executor.getJob(child.id)?.message, '已取消');
+    assert.equal(executor.cancelJob(wfId), true);
+    const wfJob = executor.getJob(wfId)!;
+    assert.equal(wfJob.dispatched, undefined);
+    assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 0);
+    assert.equal(wfJob.message, '已取消');
+    release.resolve();
+    await wf;
+  }
+});
+
+test('isLocalOnlyDispatch rejects remote providers and submitted jobs', async () => {
+  const { isLocalOnlyDispatch } = await import('../server/workflows/cancellation.ts');
+  assert.equal(isLocalOnlyDispatch('local-h3', 'local-minimax-h3'), true);
+  assert.equal(isLocalOnlyDispatch('LOCAL-H3', 'local-minimax-h3'), true);
+  assert.equal(isLocalOnlyDispatch(undefined, 'local-minimax-h3'), true);
+  assert.equal(isLocalOnlyDispatch('local-h3', undefined), true);
+  assert.equal(isLocalOnlyDispatch('local/custom', undefined), true);
+  assert.equal(isLocalOnlyDispatch('local-h3', 'atlascloud'), false);
+  assert.equal(isLocalOnlyDispatch('local/minimax-h3-fl2va', 'openai-compatible'), false);
+  assert.equal(isLocalOnlyDispatch('local-h3', 'local-minimax-h3', true), false);
 });
 
 test('mixed workflow prefers active videoDispatch workspace over generic dispatched image child', async () => {
