@@ -764,3 +764,35 @@ test('delayed save in one directory does not block an independent save', async t
     dirB,
   ], { timeout: 10_000 });
 });
+
+test('capacity wait behind two stalled saves does not exhaust a third save destination timeout', async t => {
+  const lockDir = await realpath(await mkdtemp(join(tmpdir(), 'media cap-wait-')));
+  t.after(() => rm(lockDir, { recursive: true, force: true }));
+  const release1 = Promise.withResolvers<void>();
+  const release2 = Promise.withResolvers<void>();
+  const held1 = Promise.withResolvers<void>();
+  const held2 = Promise.withResolvers<void>();
+
+  const p1 = withCrossProcessMediaLocks(['dir:cap-1'], performance.now() + 5000, async () => {
+    held1.resolve();
+    await release1.promise;
+  }, { backend: 'sqlite', lockDir });
+  const p2 = withCrossProcessMediaLocks(['dir:cap-2'], performance.now() + 5000, async () => {
+    held2.resolve();
+    await release2.promise;
+  }, { backend: 'sqlite', lockDir });
+
+  await Promise.all([held1.promise, held2.promise]);
+
+  // Short destination timeout (50 ms) must survive waiting 150 ms for a local slot.
+  let entered3 = false;
+  const p3 = withCrossProcessMediaLocks(['dir:cap-3'], performance.now() + 50, async () => {
+    entered3 = true;
+  }, { backend: 'sqlite', lockDir });
+
+  await delay(150);
+  release1.resolve();
+  release2.resolve();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(entered3, true);
+});
