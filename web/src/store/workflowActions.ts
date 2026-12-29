@@ -732,6 +732,9 @@ export async function cancelJob(
     } else if (task) {
       get().pushToast(copy.stoppedToast(task.workspaceId || copy.original), 'warning');
       void get().refreshProjects();
+    } else if (!wasQueued && cancelledJob.message && /charges may still apply|仍可能扣费/i.test(cancelledJob.message)) {
+      get().pushToast(copy.stopped, 'warning');
+      void get().refreshProjects();
     } else {
       get().pushToast(get().locale === 'zh-CN' ? '已取消任务' : 'Job cancelled', 'info');
     }

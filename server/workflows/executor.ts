@@ -460,10 +460,13 @@ export class WorkflowExecutor {
     if (!job || job.cancellable === false || (job.status !== 'queued' && job.status !== 'running')) {
       return false;
     }
-    const activeChildren = job.kind === 'workflow'
-      ? [...this.jobs.values()].filter(child => child.workflowJobId === jobId && !child.finishedAt)
+    const workflowChildren = job.kind === 'workflow'
+      ? [...this.jobs.values()].filter(child => child.workflowJobId === jobId)
       : [];
-    const dispatchedChildren = activeChildren.filter(child => Boolean(child.videoDispatch || child.videoTask));
+    const activeChildren = workflowChildren.filter(child => !child.finishedAt);
+    const dispatchedChildren = workflowChildren.filter(
+      child => (!child.finishedAt || child.status === 'cancelled') && Boolean(child.videoDispatch || child.videoTask),
+    );
     const queuedChildren = activeChildren.filter(child => child.status === 'queued' && !child.videoDispatch && !child.videoTask);
     const video = job.kind === 'workflow' ? dispatchedChildren[0] : job;
     this.cancelledJobs.add(jobId);
