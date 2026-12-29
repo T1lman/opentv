@@ -63,7 +63,7 @@ import { isApiMounted } from '../../api/transport';
 import { useLinkPreview } from './useLinkPreview';
 import { extractFirstUrl, storyLimits, validateVideo } from './adapt-input';
 import { agentDraftScope, homeDraftKey, useAppStore } from '../../store/useAppStore';
-import { clearSourceDraft, sourceDraftStore, type SourceTab } from './source-draft';
+import { clearSourceDraft, PENDING_SOURCE_SCOPE, sourceDraftStore, type SourceTab } from './source-draft';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { defaultProjectCover } from '../home/CardCover';
 import { StoryExamples } from './StoryExamples';
@@ -841,7 +841,7 @@ export function AdaptStudio() {
 
   const account = useAppStore(s => s.accountStatus);
   const storage = useAppStore(s => s.preferences);
-  const draftStore = sourceDraftStore(storage, agentDraftScope(account), Boolean(homeDraftKey(account)));
+  const draftStore = sourceDraftStore(storage, account === null ? PENDING_SOURCE_SCOPE : agentDraftScope(account), Boolean(homeDraftKey(account)));
   const sourceDraft = useStore(draftStore);
   const { sourceTab, storyTitle, storyText, videoUrl } = sourceDraft;
   const [confirmClear, setConfirmClear] = useState<typeof sourceDraft | null>(null);
