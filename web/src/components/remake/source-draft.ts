@@ -29,7 +29,8 @@ export const PENDING_SOURCE_SCOPE = 'pending';
 // Share the live draft across route mounts, including when storage is unavailable
 // or a pending analysis completes after the user has returned to the composer.
 const stores = new WeakMap<Preferences, Map<string, StoreApi<SourceDraft>>>();
-const dirtyPendingStores = new WeakSet<StoreApi<SourceDraft>>();
+const editedPendingFields = new WeakMap<StoreApi<SourceDraft>, Set<keyof SourceDraft>>();
+const adoptedTargets = new WeakMap<StoreApi<SourceDraft>, StoreApi<SourceDraft>>();
 
 export function sourceDraftStore(preferences: Preferences, scope: string, persist: boolean) {
   let scopes = stores.get(preferences);
@@ -42,14 +43,20 @@ export function sourceDraftStore(preferences: Preferences, scope: string, persis
     : persist
       ? 'homeDraft.adapt.' + scope
       : 'memory.' + scope;
-  let pendingEdit: SourceDraft | undefined;
+  let pendingStore: StoreApi<SourceDraft> | undefined;
+  let pendingPatch: Partial<SourceDraft> | undefined;
   if (scope !== PENDING_SOURCE_SCOPE) {
     const pendingSlot = 'memory.' + PENDING_SOURCE_SCOPE;
-    const pendingStore = scopes.get(pendingSlot);
+    pendingStore = scopes.get(pendingSlot);
     if (pendingStore) {
       scopes.delete(pendingSlot);
-      if (dirtyPendingStores.has(pendingStore)) {
-        pendingEdit = pendingStore.getState();
+      const edited = editedPendingFields.get(pendingStore);
+      if (edited && edited.size > 0) {
+        const state = pendingStore.getState();
+        pendingPatch = {};
+        for (const key of edited) {
+          pendingPatch[key] = state[key] as never;
+        }
       }
     }
   }
@@ -59,29 +66,52 @@ export function sourceDraftStore(preferences: Preferences, scope: string, persis
     const key = scope !== PENDING_SOURCE_SCOPE && persist ? slot : undefined;
     store = createStore<SourceDraft>(() => readDraft(preferences, key));
     scopes.set(slot, store);
+    if (scope === PENDING_SOURCE_SCOPE) {
+      const rawSetState = store.setState;
+      store.setState = ((partial, replace) => {
+        const patch = typeof partial === 'function' ? partial(store!.getState()) : partial;
+        rawSetState(partial, replace as never);
+        if (patch && typeof patch === 'object') {
+          let edited = editedPendingFields.get(store!);
+          if (!edited) {
+            edited = new Set();
+            editedPendingFields.set(store!, edited);
+          }
+          for (const k of Object.keys(patch) as (keyof SourceDraft)[]) {
+            if (patch[k] !== undefined) edited.add(k);
+          }
+        }
+      }) as typeof store.setState;
+    }
     store.subscribe(value => {
-      if (scope === PENDING_SOURCE_SCOPE) {
-        dirtyPendingStores.add(store!);
-        return;
-      }
+      if (scope === PENDING_SOURCE_SCOPE) return;
       try { if (key) preferences.set(key, JSON.stringify(value)); }
       catch { /* fail-open: Keep the in-memory draft when storage is full. */ }
     });
   }
-  if (pendingEdit) store.setState(pendingEdit);
+  if (pendingStore) adoptedTargets.set(pendingStore, store);
+  if (pendingPatch) store.setState(pendingPatch);
   return store;
+}
+
+export function adoptPendingSourceDraft(preferences: Preferences, scope: string, persist: boolean) {
+  if (scope === PENDING_SOURCE_SCOPE) return;
+  const scopes = stores.get(preferences);
+  if (!scopes?.has('memory.' + PENDING_SOURCE_SCOPE)) return;
+  sourceDraftStore(preferences, scope, persist);
 }
 
 // A late success must not discard edits made while the request was in flight.
 export function clearSourceDraft(store: StoreApi<SourceDraft>, submitted: SourceDraft) {
-  const current = store.getState();
+  const target = adoptedTargets.get(store) ?? store;
+  const current = target.getState();
   switch (submitted.sourceTab) {
     case 'link':
-      if (current.videoUrl === submitted.videoUrl) store.setState({ videoUrl: '' });
+      if (current.videoUrl === submitted.videoUrl) target.setState({ videoUrl: '' });
       break;
     case 'story':
       if (current.storyTitle === submitted.storyTitle && current.storyText === submitted.storyText) {
-        store.setState({ storyTitle: '', storyText: '' });
+        target.setState({ storyTitle: '', storyText: '' });
       }
       break;
   }

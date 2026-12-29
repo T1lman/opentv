@@ -38,6 +38,7 @@ import { defaultAgentId, normalizeAgentId, selectableAgents, selectCliModels } f
 import type { WorkflowScope } from '@shared/workflow-scope';
 import type { planCheckout } from './checkout-refresh';
 import { accountAccessChanged, accountUpdate, loginPollUpdates } from './account-update';
+import { adoptPendingSourceDraft } from '../components/remake/source-draft';
 import { LOGIN_CHANGE_KEY, createLoginFallback, checkBrowserLoginOnce, loginFailure, loginOutcome, loginTimeLeft, pollBrowserLogin, shareLogin } from './login-poll';
 declare const __OPENTV_MOUNTED__: boolean;
 const mountedBuild = typeof __OPENTV_MOUNTED__ !== 'undefined' && __OPENTV_MOUNTED__;
@@ -4879,6 +4880,9 @@ function createAppStore(
     }
     const before = previous.accountStatus;
     const next = state.accountStatus;
+    if (before === null && next !== null) {
+      adoptPendingSourceDraft(state.preferences, agentDraftScope(next), Boolean(homeDraftKey(next)));
+    }
     if (before !== next && (agentDraftScope(before) !== agentDraftScope(next) ||
         before?.accountScope !== next?.accountScope)) {
       accountLifetime.abort();

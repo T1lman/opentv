@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  adoptPendingSourceDraft,
   clearSourceDraft,
   PENDING_SOURCE_SCOPE,
   sourceDraftStore,
@@ -48,7 +50,7 @@ test('no startup edit preserves existing saved draft and intentional clear persi
   const signedIn = '["user-1","ws-1"]';
   backing.set('homeDraft.adapt.' + signedIn, JSON.stringify({
     sourceTab: 'story',
-    videoUrl: '',
+    videoUrl: 'https://example.com/saved.mp4',
     storyTitle: 'Saved Title',
     storyText: 'Saved Body',
   }));
@@ -59,15 +61,166 @@ test('no startup edit preserves existing saved draft and intentional clear persi
   const resolved = sourceDraftStore(prefs, signedIn, true);
   assert.equal(resolved.getState().storyTitle, 'Saved Title');
   assert.equal(resolved.getState().storyText, 'Saved Body');
+  assert.equal(resolved.getState().videoUrl, 'https://example.com/saved.mp4');
 
-  // Intentional clear during startup overwrites saved draft once resolved.
+  // Intentional clear of story fields clears only those fields and preserves videoUrl.
   const prefs2 = memoryPrefs(backing);
   const pending2 = sourceDraftStore(prefs2, PENDING_SOURCE_SCOPE, false);
   pending2.setState({ sourceTab: 'story', storyTitle: '', storyText: '' });
   const cleared = sourceDraftStore(prefs2, signedIn, true);
   assert.equal(cleared.getState().storyTitle, '');
   assert.equal(cleared.getState().storyText, '');
-  assert.equal(sourceDraftStore(memoryPrefs(backing), signedIn, true).getState().storyTitle, '');
+  assert.equal(cleared.getState().videoUrl, 'https://example.com/saved.mp4');
+  const reopened = sourceDraftStore(memoryPrefs(backing), signedIn, true);
+  assert.equal(reopened.getState().storyTitle, '');
+  assert.equal(reopened.getState().storyText, '');
+  assert.equal(reopened.getState().videoUrl, 'https://example.com/saved.mp4');
+});
+
+test('tab-only and title-only startup edits preserve untouched saved fields', () => {
+  const signedIn = '["user-1","ws-1"]';
+  const saved = {
+    sourceTab: 'link' as const,
+    videoUrl: 'https://example.com/video.mp4',
+    storyTitle: 'Saved Title',
+    storyText: 'Saved Body',
+  };
+
+  // Tab-only switch to Story preserves title, body, and URL.
+  const storyBacking = new Map<string, string>([['homeDraft.adapt.' + signedIn, JSON.stringify(saved)]]);
+  const storyPrefs = memoryPrefs(storyBacking);
+  const storyPending = sourceDraftStore(storyPrefs, PENDING_SOURCE_SCOPE, false);
+  storyPending.setState({ sourceTab: 'story' });
+  sourceDraftStore(storyPrefs, signedIn, true);
+  assert.deepEqual(sourceDraftStore(memoryPrefs(storyBacking), signedIn, true).getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/video.mp4',
+    storyTitle: 'Saved Title',
+    storyText: 'Saved Body',
+  });
+
+  // Tab-only switch to Upload preserves title, body, and URL.
+  const uploadBacking = new Map<string, string>([['homeDraft.adapt.' + signedIn, JSON.stringify(saved)]]);
+  const uploadPrefs = memoryPrefs(uploadBacking);
+  const uploadPending = sourceDraftStore(uploadPrefs, PENDING_SOURCE_SCOPE, false);
+  uploadPending.setState({ sourceTab: 'upload' });
+  sourceDraftStore(uploadPrefs, signedIn, true);
+  assert.deepEqual(sourceDraftStore(memoryPrefs(uploadBacking), signedIn, true).getState(), {
+    sourceTab: 'upload',
+    videoUrl: 'https://example.com/video.mp4',
+    storyTitle: 'Saved Title',
+    storyText: 'Saved Body',
+  });
+
+  // Title-only edit preserves saved storyText and videoUrl.
+  const titleBacking = new Map<string, string>([['homeDraft.adapt.' + signedIn, JSON.stringify(saved)]]);
+  const titlePrefs = memoryPrefs(titleBacking);
+  const titlePending = sourceDraftStore(titlePrefs, PENDING_SOURCE_SCOPE, false);
+  titlePending.setState({ sourceTab: 'story', storyTitle: 'New Title' });
+  sourceDraftStore(titlePrefs, signedIn, true);
+  assert.deepEqual(sourceDraftStore(memoryPrefs(titleBacking), signedIn, true).getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/video.mp4',
+    storyTitle: 'New Title',
+    storyText: 'Saved Body',
+  });
+});
+
+test('pending draft binds to first resolved account even when composer is unmounted', () => {
+  const scopeA = '["user-a","ws-a"]';
+  const scopeB = '["user-b","ws-b"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scopeA, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/a.mp4',
+      storyTitle: 'A Saved',
+      storyText: 'A Body',
+    })],
+    ['homeDraft.adapt.' + scopeB, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/b.mp4',
+      storyTitle: 'B Saved',
+      storyText: 'B Body',
+    })],
+  ]);
+  const prefs = memoryPrefs(backing);
+
+  // User types while account A loads, then leaves Drama Adaptation.
+  const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+  pending.setState({ storyText: 'A Startup Edit' });
+
+  // Account A resolves while composer is unmounted.
+  adoptPendingSourceDraft(prefs, scopeA, true);
+
+  // User switches to account B and opens Drama Adaptation -> B keeps its own saved draft.
+  const storeB = sourceDraftStore(prefs, scopeB, true);
+  assert.deepEqual(storeB.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/b.mp4',
+    storyTitle: 'B Saved',
+    storyText: 'B Body',
+  });
+
+  // Account A later reopens and recovers its startup edit merged with untouched saved fields.
+  const reopenedA = sourceDraftStore(memoryPrefs(backing), scopeA, true);
+  assert.deepEqual(reopenedA.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/a.mp4',
+    storyTitle: 'A Saved',
+    storyText: 'A Startup Edit',
+  });
+
+  // Static guard: useAppStore wires adoptPendingSourceDraft on initial account resolution.
+  const appStoreSource = readFileSync(
+    new URL('../web/src/store/useAppStore.ts', import.meta.url),
+    'utf8',
+  );
+  assert.match(appStoreSource, /before === null && next !== null/);
+  assert.match(appStoreSource, /adoptPendingSourceDraft\(/);
+});
+
+test('clearSourceDraft targets adopted store and preserves edits made during analysis', () => {
+  const signedIn = '["user-1","ws-1"]';
+
+  // Unchanged story submitted from pending clears the adopted store on reopen.
+  const backing1 = new Map<string, string>([
+    ['homeDraft.adapt.' + signedIn, JSON.stringify({
+      sourceTab: 'link',
+      videoUrl: 'https://example.com/keep.mp4',
+      storyTitle: '',
+      storyText: '',
+    })],
+  ]);
+  const prefs1 = memoryPrefs(backing1);
+  const pending1 = sourceDraftStore(prefs1, PENDING_SOURCE_SCOPE, false);
+  pending1.setState({ sourceTab: 'story', storyTitle: 'Submitted Title', storyText: 'Submitted Body' });
+  const submitted1 = { ...pending1.getState() };
+  // Account resolves while analysis is in flight.
+  sourceDraftStore(prefs1, signedIn, true);
+  // Analysis succeeds and clears via the captured pending store reference.
+  clearSourceDraft(pending1, submitted1);
+  assert.deepEqual(sourceDraftStore(memoryPrefs(backing1), signedIn, true).getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/keep.mp4',
+    storyTitle: '',
+    storyText: '',
+  });
+
+  // Edited after adoption -> clearSourceDraft keeps the newer edit on reopen.
+  const backing2 = new Map<string, string>();
+  const prefs2 = memoryPrefs(backing2);
+  const pending2 = sourceDraftStore(prefs2, PENDING_SOURCE_SCOPE, false);
+  pending2.setState({ sourceTab: 'story', storyTitle: 'Submitted', storyText: 'Original' });
+  const submitted2 = { ...pending2.getState() };
+  const resolved2 = sourceDraftStore(prefs2, signedIn, true);
+  resolved2.setState({ storyText: 'Edited after adoption' });
+  clearSourceDraft(pending2, submitted2);
+  assert.deepEqual(sourceDraftStore(memoryPrefs(backing2), signedIn, true).getState(), {
+    sourceTab: 'story',
+    videoUrl: '',
+    storyTitle: 'Submitted',
+    storyText: 'Edited after adoption',
+  });
 });
 
 test('confirmed local scope stays separate and clearSourceDraft keeps in-flight edits', () => {
