@@ -25,39 +25,41 @@ export type CrossProcessLockOptions = {
   lockDir?: string;
 };
 
+const MAX_CONCURRENT_LOCK_BATCHES = 2;
+
 let sqliteModulePromise: Promise<typeof import('node:sqlite')> | undefined;
-let inProcessGate: Promise<void> = Promise.resolve();
+let activeLockBatches = 0;
+const lockBatchWaiters: Array<() => void> = [];
 
 async function withInProcessLockSlot<T>(deadline: number, work: () => Promise<T>): Promise<T> {
-  const prev = inProcessGate;
-  const next = Promise.withResolvers<void>();
-  inProcessGate = next.promise;
-  let acquired = false;
-  let timer: NodeJS.Timeout | undefined;
-  try {
+  if (activeLockBatches >= MAX_CONCURRENT_LOCK_BATCHES) {
     const remaining = deadline - performance.now();
-    if (remaining <= 0) {
-      throw busyError();
-    }
-    const timeout = new Promise<'timeout'>(resolve => {
+    if (remaining <= 0) throw busyError();
+    let waiter: (() => void) | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await new Promise<'acquired' | 'timeout'>(resolve => {
+      waiter = () => resolve('acquired');
+      lockBatchWaiters.push(waiter);
       timer = setTimeout(() => resolve('timeout'), remaining);
       timer.unref?.();
     });
-    const outcome = await Promise.race([
-      prev.then(() => 'acquired' as const),
-      timeout,
-    ]);
+    if (timer) clearTimeout(timer);
     if (outcome === 'timeout') {
+      const idx = waiter ? lockBatchWaiters.indexOf(waiter) : -1;
+      if (idx >= 0) lockBatchWaiters.splice(idx, 1);
       throw busyError();
     }
-    acquired = true;
+  } else {
+    activeLockBatches += 1;
+  }
+  try {
     return await work();
   } finally {
-    if (timer) clearTimeout(timer);
-    if (acquired) {
-      next.resolve();
+    const next = lockBatchWaiters.shift();
+    if (next) {
+      next();
     } else {
-      void prev.finally(() => next.resolve());
+      activeLockBatches -= 1;
     }
   }
 }
@@ -114,7 +116,7 @@ async function acquireIpcLock(address: string, deadline: number): Promise<Releas
         await delay(LOCK_POLL_MS);
         continue;
       }
-      if (['EACCES', 'EPERM', 'EAFNOSUPPORT', 'ENOSYS', 'EINVAL', 'EMFILE', 'ENFILE'].includes(code)) return undefined;
+      if (['EACCES', 'EPERM', 'EAFNOSUPPORT', 'ENOSYS', 'EINVAL'].includes(code)) return undefined;
       throw error;
     }
   }
@@ -274,8 +276,9 @@ export async function withCrossProcessMediaLocks<T>(
           throw Object.assign(new Error('No cross-process media lock backend is available.'), { code: 'ENOSYS' });
         }
         const sqliteDir = await resolveSqliteLockDir(options?.lockDir);
-        const release = await acquireSqliteLock('media-saves', sqliteDir, deadline);
-        held.push(release);
+        for (const key of sorted) {
+          held.push(await acquireSqliteLock(key, sqliteDir, deadline));
+        }
       }
       return await work();
     } finally {
