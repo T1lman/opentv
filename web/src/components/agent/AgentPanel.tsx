@@ -904,7 +904,7 @@ export const AgentPanel: React.FC<{ dock: 'sidebar' | 'floating' }> = ({ dock })
           uploaded.push(item);
         }
         void refreshProjectAssets(ctx.activeProjectId);
-        setAttachments((prev) => {
+        ctx.setAttachments((prev) => {
           const next = [...prev];
           for (const item of uploaded) {
             if (!next.some((existing) => existing.relativePath === item.relativePath)) {

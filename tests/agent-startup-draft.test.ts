@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   adoptAllPendingDrafts,
@@ -121,4 +122,72 @@ test('captured pending-scope updaters redirect to resolved scope for delayed cle
     { relativePath: 'second.png' },
   ]);
   assert.equal(Object.hasOwn(attachments, PENDING_DRAFT_SCOPE + suffix), false);
+});
+
+test('uploads after switching conversations deliver only to the conversation where upload started', () => {
+  const convA = ':proj:cA:sA';
+  const convB = ':proj:cB:sB';
+  const convC = ':proj:cC:sC';
+  const accountA = '["user-a","ws-a"]';
+
+  // Open convA during startup, then account A resolves.
+  let attachments: Record<string, Array<{ relativePath: string }>> = {};
+  attachments = adoptAllPendingDrafts(attachments, accountA);
+
+  // Switch to convB and capture convB's attachment setter when upload starts.
+  const uploadScope = accountA;
+  const uploadSuffix = convB;
+
+  // Switch to convC before the upload completes.
+  const _activeBeforeFinish = convC;
+  attachments = updateDraftField(
+    attachments,
+    uploadScope,
+    uploadSuffix,
+    [],
+    (prev) => [...prev, { relativePath: 'b-upload.png' }],
+    accountA,
+  );
+
+  assert.equal(attachments[accountA + convA], undefined);
+  assert.deepEqual(attachments[accountA + convB], [{ relativePath: 'b-upload.png' }]);
+  assert.equal(attachments[accountA + _activeBeforeFinish], undefined);
+});
+
+test('uploads started after sign-out deliver only to the signed-out draft and leave previous account untouched', () => {
+  const convA = ':proj:cA:sA';
+  const convB = ':proj:cB:sB';
+  const accountA = '["user-a","ws-a"]';
+
+  // User had an attachment in accountA, signs out (scope becomes 'local'), and starts an upload in convA.
+  let attachments: Record<string, Array<{ relativePath: string }>> = {
+    [accountA + convA]: [{ relativePath: 'existing-a.png' }],
+  };
+  const uploadScope = 'local';
+  const uploadSuffix = convA;
+
+  // Switch to another conversation before the upload resolves.
+  attachments = updateDraftField(
+    attachments,
+    uploadScope,
+    uploadSuffix,
+    [],
+    (prev) => [...prev, { relativePath: 'local-upload.png' }],
+    'local',
+  );
+
+  assert.deepEqual(attachments[accountA + convA], [{ relativePath: 'existing-a.png' }]);
+  assert.deepEqual(attachments['local' + convA], [{ relativePath: 'local-upload.png' }]);
+  assert.equal(attachments['local' + convB], undefined);
+});
+
+test('handleFilesUpload updates attachments through ctx.setAttachments rather than a stale closure', () => {
+  const source = readFileSync(new URL('../web/src/components/agent/AgentPanel.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('const handleFilesUpload = useCallback');
+  assert.notEqual(start, -1, 'handleFilesUpload should exist');
+  const end = source.indexOf('const handleSendText = useCallback', start);
+  assert.notEqual(end, -1, 'handleSendText should follow handleFilesUpload');
+  const body = source.slice(start, end);
+  assert.match(body, /ctx\.setAttachments\(/);
+  assert.doesNotMatch(body, /(?<!ctx\.)setAttachments\(/);
 });
