@@ -14,14 +14,14 @@ import { formatUserError } from '../web/src/utils/errorDisplay.ts';
 import { canvasFixture, loadUi } from './helpers/agent-context-fixture.ts';
 import { VALID_MP4_BUFFER, VALID_PNG_BUFFER } from './fixtures/media.ts';
 
-async function fixture(t: TestContext, type: 'image' | 'video', batchCount = 1) {
+async function fixture(t: TestContext, type: 'image' | 'video' | 'audio', batchCount = 1) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'workflow-failures-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = new ProjectStore(root);
   const { project, canvas } = await store.createProject({ name: 'Station' });
   const ids = [project.id, canvas.id] as const;
   await store.addNode(...ids, { type, id: 'shot', data: {
-    batchCount, prompt: 'Train', mode: type === 'video' ? 'text-to-video' : 'text-to-image',
+    batchCount, prompt: 'Train', mode: type === 'video' ? 'text-to-video' : type === 'image' ? 'text-to-image' : undefined,
   } });
   const unexpected = async () => { throw new Error('Unexpected generation'); };
   const providers: ProviderGatewayLike = {
@@ -365,4 +365,107 @@ for (const count of [1, 2]) test('an order arriving during preflight has ' + (co
   const warning = count === 1 ? 0 : 2;
   assert.equal(executor.getJob('check')?.batchWarning, warning);
   assert.equal((await store.getCanvas(...ids)).nodes[0].data.batchWarning, warning);
+});
+
+test('image node stopped before parent workflow retains charge warning without videoDispatch', async t => {
+  const { executor, ids, providers } = await fixture(t, 'image', 1);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  providers.generateImage = async input => {
+    calls++;
+    await input.beforeDispatch?.();
+    entered.resolve();
+    await release.promise;
+    throw new Error('aborted');
+  };
+  let wfId = '';
+  const wf = assert.rejects(
+    executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
+  );
+  await entered.promise;
+  const child = executor.listJobs(ids[0]).find(j => j.workflowJobId === wfId);
+  assert.ok(child);
+  assert.equal(child.dispatched, true);
+  assert.equal(child.videoDispatch, undefined);
+  assert.equal(executor.cancelJob(child.id), true);
+  assert.match(executor.getJob(child.id)?.message ?? '', /Charges may still apply/i);
+
+  assert.equal(executor.cancelJob(wfId), true);
+  const wfJob = executor.getJob(wfId)!;
+  assert.equal(wfJob.dispatched, true);
+  assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 1);
+  assert.match(wfJob.message ?? '', /Charges may still apply/i);
+  release.resolve();
+  await wf;
+  assert.equal(calls, 1);
+});
+
+test('parent workflow stopped directly while image child is dispatched retains charge warning', async t => {
+  const { executor, ids, providers } = await fixture(t, 'image', 1);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  providers.generateImage = async input => {
+    await input.beforeDispatch?.();
+    entered.resolve();
+    await release.promise;
+    throw new Error('aborted');
+  };
+  let wfId = '';
+  const wf = assert.rejects(
+    executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
+  );
+  await entered.promise;
+  assert.equal(executor.cancelJob(wfId), true);
+  const wfJob = executor.getJob(wfId)!;
+  assert.equal(wfJob.dispatched, true);
+  assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 1);
+  assert.match(wfJob.message ?? '', /Charges may still apply/i);
+  release.resolve();
+  await wf;
+});
+
+test('audio node stopped after beforeDispatch retains charge warning', async t => {
+  const { executor, ids, providers } = await fixture(t, 'audio', 1);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  providers.generateAudio = async input => {
+    await input.beforeDispatch?.();
+    entered.resolve();
+    await release.promise;
+    throw new Error('aborted');
+  };
+  const run = assert.rejects(executor.runNode(...ids, 'shot', { jobId: 'aud-1' }));
+  await entered.promise;
+  assert.equal(executor.cancelJob('aud-1'), true);
+  const job = executor.getJob('aud-1')!;
+  assert.equal(job.dispatched, true);
+  assert.match(job.message ?? '', /Charges may still apply/i);
+  release.resolve();
+  await run;
+});
+
+test('cancelling an image workflow before dispatch or after onDispatchRejected preserves no-charge message', async t => {
+  const { executor, ids, providers } = await fixture(t, 'image', 1);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  providers.generateImage = async input => {
+    await input.beforeDispatch?.();
+    input.onDispatchRejected?.();
+    entered.resolve();
+    await release.promise;
+    throw new Error('aborted');
+  };
+  let wfId = '';
+  const wf = assert.rejects(
+    executor.runWorkflow(...ids, { all: true, onWorkflowStarted: id => { wfId = id; } }),
+  );
+  await entered.promise;
+  assert.equal(executor.cancelJob(wfId), true);
+  const wfJob = executor.getJob(wfId)!;
+  assert.equal(wfJob.dispatched, undefined);
+  assert.equal(wfJob.cancelledSummary?.stoppedDispatched, 0);
+  assert.equal(wfJob.message, '已取消');
+  release.resolve();
+  await wf;
 });

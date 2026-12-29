@@ -945,6 +945,8 @@ export interface WorkflowJob {
   nodeFailures?: import('./workflow-scope.ts').NodeFailure[];
   batchWarning?: number;
   workflowJobId?: string;
+  /** True once a provider request has been dispatched (image, audio, or video) and charges may apply. */
+  dispatched?: boolean;
   videoDispatch?: { status: 'submitting' | 'stopped'; workspaceId?: string };
   videoTask?: Pick<VideoOrder, 'taskId' | 'workspaceId' | 'status' | 'actualCostUsd'>;
   /** Monotonic executor update sequence so delayed HTTP poll snapshots never overwrite newer state transitions. */
