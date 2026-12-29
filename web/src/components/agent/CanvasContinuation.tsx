@@ -18,8 +18,29 @@ export type CanvasTask = {
 // A transfer belongs to one destination conversation, even if other sessions use the same canvas.
 export function canvasTaskKey(session: AgentSession | null, account: AccountStatus | null) {
   if (!session) return '';
-  const owner = account?.signedIn ? [account.userId || account.email || account.accountScope, account.workspaceId] : null;
+  const owner = session.accountOwner
+    ? session.accountOwner
+    : account === null
+      ? 'pending'
+      : account.signedIn
+        ? [account.userId || account.email || account.accountScope, account.workspaceId]
+        : null;
   return JSON.stringify([owner, session.projectId, session.canvasId, session.id]);
+}
+
+export function adoptPendingTask(
+  tasks: Record<string, CanvasTask | undefined>,
+  session: AgentSession | null,
+  account: AccountStatus | null,
+): Record<string, CanvasTask | undefined> {
+  if (!session || (account === null && !session.accountOwner)) return tasks;
+  const pendingKey = JSON.stringify(['pending', session.projectId, session.canvasId, session.id]);
+  if (!Object.hasOwn(tasks, pendingKey)) return tasks;
+  const resolvedKey = canvasTaskKey(session, account);
+  if (resolvedKey === pendingKey) return tasks;
+  const next = { ...tasks, [resolvedKey]: tasks[pendingKey] };
+  delete next[pendingKey];
+  return next;
 }
 
 // References have project and canvas semantics. Do not turn text copied from another
