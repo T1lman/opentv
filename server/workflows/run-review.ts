@@ -95,8 +95,8 @@ export function fingerprint(snapshot: Awaited<ReturnType<typeof captureRunInputs
   const { projectId, canvasId, nodeId, inputs, incoming, aspectRatio, entities, lock, files } = snapshot;
   const request = {
     ...inputs,
-    ...(spec?.durationSec !== undefined ? { durationSec: spec.durationSec } : {}),
-    ...(spec?.resolution !== undefined ? { resolution: spec.resolution } : {}),
+    ...(spec?.resolution !== undefined && inputs.resolution === undefined ? { resolution: spec.resolution } : {}),
+    ...(spec?.durationSec !== undefined && inputs.durationSec === undefined ? { durationSec: spec.durationSec } : {}),
   };
   return digest([projectId, canvasId, nodeId, request, incoming, aspectRatio, entities, lock, files]);
 }
