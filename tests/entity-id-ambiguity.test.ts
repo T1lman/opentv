@@ -723,6 +723,65 @@ for (const scope of ['shot', 'project'] as const) {
     });
   }
 
+  for (const mode of ['swap-and-reorder', 'voice-reassignment'] as const) {
+    for (const reversed of [false, true]) {
+      test(`${mode} requires a fresh choice before ID allocation (${scope}, reversed=${reversed})`, async t => {
+        const cast = sameVisualVoiceCast();
+        if (reversed) cast.reverse();
+        const { root, store, ids } = await setup(t, cast);
+        const [projectId, canvasId] = ids;
+        await store.addNode(...ids, { id: 'second', type: 'image', data: { label: 'Second', prompt: 'roof' } });
+        const asset = path.join(root, projectId, 'assets/refs/Sam.png');
+        await mkdir(path.dirname(asset), { recursive: true });
+        await writeFile(asset, VALID_PNG_BUFFER);
+
+        const { useAppStore, api, server } = await loadCanvasStore(t);
+        const project = await store.getProject(projectId);
+        useAppStore.setState({ projects: [project], activeProjectId: projectId, pushToast: () => {} });
+        api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
+        api.listProjects = async () => ({ projects: [await store.getProject(projectId)], issues: [] });
+        const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+        const confirm = t.mock.fn(async () => true);
+        const choose = (voice: string) => {
+          const { projects, updateProject } = useAppStore.getState();
+          const entities: StoryEntity[] = projects[0].entities!;
+          return recoverAmbiguousCharacterLock({
+            projectId, canvasId, nodeId: 'shot', characterId: 'c1', entities, updateProject,
+            selected: entities.find(item => item.voiceId === voice),
+            confirmProject: scope === 'project' ? confirm : undefined,
+          });
+        };
+
+        let edited: StoryEntity[];
+        if (mode === 'swap-and-reorder') {
+          // Swap the Sams' voices and move Nora from last to first (or first to last when reversed).
+          const swapped = sameVisualVoiceCast('Puck', 'Zephyr');
+          const nora = swapped.find(item => item.id === 'c2')!;
+          const sams = swapped.filter(item => item.id === 'c1');
+          if (reversed) sams.reverse();
+          edited = reversed ? [...sams, nora] : [nora, ...sams];
+        } else {
+          // Change Sam A's voice (Zephyr -> Puck) and Sam B's voice (Puck -> Kore).
+          edited = sameVisualVoiceCast('Puck', 'Kore');
+          if (reversed) edited.reverse();
+        }
+        await store.updateProject(projectId, { entities: edited });
+        assert.equal(await choose('Zephyr'), false);
+        assert.deepEqual((await new ProjectStore(root).getProject(projectId)).entities, edited);
+        assert.deepEqual(useAppStore.getState().projects[0].entities, edited);
+        assert.equal(await choose('Puck'), true);
+        assert.equal(confirm.mock.callCount(), scope === 'project' ? 2 : 0);
+
+        const reopened = (await new ProjectStore(root).getProject(projectId)).entities!;
+        assert.deepEqual(reopened.map(e => e.voiceId), edited.map(e => e.voiceId));
+        assert.deepEqual(entitiesForId(reopened, 'c1', canvasId, 'shot').map(m => m.entity.voiceId), ['Puck']);
+        assert.equal(entitiesForId(reopened, 'c1', canvasId, 'second').length, scope === 'shot' ? 2 : 1);
+        assert.deepEqual(entitiesForId(reopened, 'c2', canvasId, 'second').map(m => m.entity), cast.filter(e => e.id === 'c2'));
+        assert.deepEqual(await readFile(asset), VALID_PNG_BUFFER);
+      });
+    }
+  }
+
   for (const voice of ['Puck', null]) {
     test(`rejects a selected voice changed to ${voice ?? 'no voice'} on both Sams (${scope})`, async t => {
       const cast = sameVisualVoiceCast('Zephyr', voice);
@@ -804,7 +863,7 @@ test('voice-only duplicate recovery preserves concurrent voice edits and rejects
       api.updateProject = (id: string, patch: ProjectPatchObject) => applyProjectUpdate(store, id, patch);
       const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
 
-      const edited = initial.entities!.slice().reverse().map(item => {
+      const edited = initial.entities!.map(item => {
         if (mode === 'other-character' && item.name === 'Nora') return { ...item, voiceId: 'Kore' };
         if (mode === 'other-sam' && item.name === 'Sam' && item.voiceId === 'Puck') return { ...item, voiceId: 'Fenrir' };
         if (mode === 'selected-sam' && item.name === 'Sam' && item.voiceId === 'Zephyr') return { ...item, voiceId: 'Fenrir' };
