@@ -20,6 +20,7 @@ export interface CompatibleModelDeclaration {
   maxTokens?: number;
   maxTokensField?: 'max_tokens' | 'max_completion_tokens';
   supportsReasoning?: boolean;
+  supportsReasoningEffort?: boolean;
   upscaleRange?: [number, number];
   protocol?: CompatibleProtocol;
   modality?: ModelModality;

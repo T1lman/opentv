@@ -256,7 +256,11 @@ async function executeTurn(turn: PiTurn): Promise<void> {
       id: info.id, name: info.name, reasoning: info.reasoning, input: info.input,
       contextWindow: info.contextWindow ?? 32768, maxTokens: info.maxTokens ?? 4096,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      compat: transport.compat && { ...transport.compat, maxTokensField: info.maxTokensField },
+      compat: transport.compat && {
+        ...transport.compat,
+        maxTokensField: info.maxTokensField,
+        ...(info.supportsReasoningEffort !== undefined ? { supportsReasoningEffort: info.supportsReasoningEffort } : {}),
+      },
     }],
   });
   // The completions SDK requires a non-empty value even for anonymous servers.
