@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { createStore } from 'zustand/vanilla';
 import {
-  adoptPendingSourceDraft,
+  accountSourceDraftStore,
   clearSourceDraft,
   PENDING_SOURCE_SCOPE,
-  restorePendingEdits,
-  snapshotPendingEdits,
   sourceDraftStore,
   storyExampleUndo,
 } from '../web/src/components/remake/source-draft.ts';
+import { agentDraftScope } from '../web/src/store/draftScope.ts';
+import type { AccountStatus } from '../shared/types.ts';
 import type { Preferences } from '../web/src/store/preferences.ts';
 
 function memoryPrefs(backing = new Map<string, string>()): Preferences {
@@ -130,8 +131,10 @@ test('tab-only and title-only startup edits preserve untouched saved fields', ()
 });
 
 test('pending draft binds to first resolved account even when composer is unmounted', () => {
-  const scopeA = '["user-a","ws-a"]';
-  const scopeB = '["user-b","ws-b"]';
+  const accountA = { signedIn: true, userId: 'user-a', workspaceId: 'ws-a' } as AccountStatus;
+  const scopeA = agentDraftScope(accountA);
+  const accountB = { signedIn: true, userId: 'user-b', workspaceId: 'ws-b' } as AccountStatus;
+  const scopeB = agentDraftScope(accountB);
   const backing = new Map<string, string>([
     ['homeDraft.adapt.' + scopeA, JSON.stringify({
       sourceTab: 'story',
@@ -149,14 +152,17 @@ test('pending draft binds to first resolved account even when composer is unmoun
   const prefs = memoryPrefs(backing);
 
   // User types while account A loads, then leaves Drama Adaptation.
-  const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+  const app = createStore<{ accountStatus: AccountStatus | null }>(() => ({ accountStatus: null }));
+  const pending = accountSourceDraftStore(prefs, null, app);
+  assert.equal(accountSourceDraftStore(prefs, null, app), pending);
   pending.setState({ storyText: 'A Startup Edit' });
 
   // Account A resolves while composer is unmounted.
-  adoptPendingSourceDraft(prefs, scopeA, true);
+  app.setState({ accountStatus: accountA });
 
   // User switches to account B and opens Drama Adaptation -> B keeps its own saved draft.
-  const storeB = sourceDraftStore(prefs, scopeB, true);
+  app.setState({ accountStatus: accountB });
+  const storeB = accountSourceDraftStore(prefs, accountB, app);
   assert.deepEqual(storeB.getState(), {
     sourceTab: 'story',
     videoUrl: 'https://example.com/b.mp4',
@@ -173,13 +179,11 @@ test('pending draft binds to first resolved account even when composer is unmoun
     storyText: 'A Startup Edit',
   });
 
-  // Static guard: useAppStore wires adoptPendingSourceDraft on initial account resolution.
-  const appStoreSource = readFileSync(
-    new URL('../web/src/store/useAppStore.ts', import.meta.url),
-    'utf8',
+  // Static guard: the composer passes the app store whose account the draft waits for.
+  assert.match(
+    readFileSync(new URL('../web/src/components/remake/AdaptStudio.tsx', import.meta.url), 'utf8'),
+    /accountSourceDraftStore\(storage, account, useAppStore\)/,
   );
-  assert.match(appStoreSource, /before === null && next !== null/);
-  assert.match(appStoreSource, /adoptPendingSourceDraft\(/);
 });
 
 test('clearSourceDraft targets adopted store and preserves edits made during analysis', () => {
@@ -252,11 +256,11 @@ test('undoing a startup example preserves saved story while intentional clear st
     ]);
     const prefs = memoryPrefs(backing);
     const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
-    const before = snapshotPendingEdits(pending);
+    const undoMeta = storyExampleUndo(pending);
+    const before = undoMeta.capture();
     pending.setState({ storyTitle: 'Example Title', storyText: 'Example Body' });
     // Undo restores the empty fields and previous pending edit tracking.
-    pending.setState({ storyTitle: '', storyText: '' });
-    restorePendingEdits(pending, before);
+    undoMeta.restore(before, { title: '', text: '' });
 
     sourceDraftStore(prefs, scope, true);
     const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
@@ -564,3 +568,43 @@ test('untitled submission clears body after storage recovery while preserving re
     storyText: '',
   });
 });
+
+for (const [kind, submission] of [
+  ['untitled story', { sourceTab: 'story', storyText: 'Submitted body' }],
+  ['titled story', { sourceTab: 'story', storyTitle: 'Submitted title', storyText: 'Submitted body' }],
+  ['link', { sourceTab: 'link', videoUrl: 'https://example.com/submitted.mp4' }],
+] as const) {
+  test(`cleanup of a submitted ${kind} that triggers the first successful read keeps the saved draft`, () => {
+    for (const scope of ['["user-1","ws-1"]', 'local']) {
+      for (const storyText of ['F', 'F'.repeat(15_000)]) {
+        for (const startup of [true, false]) {
+          const saved = {
+            sourceTab: 'story',
+            videoUrl: 'https://example.com/saved.mp4',
+            storyTitle: 'Saved Title',
+            storyText,
+          };
+          const backing = new Map([['homeDraft.adapt.' + scope, JSON.stringify(saved)]]);
+          const prefs = memoryPrefs(backing);
+          const read = prefs.get;
+          prefs.get = () => { throw new Error('storage outage'); };
+
+          // Submit either before the account resolves or directly in the resolved scope.
+          const source = startup
+            ? sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false)
+            : sourceDraftStore(prefs, scope, true);
+          source.setState(submission);
+          const submitted = { ...source.getState() };
+          const resolved = sourceDraftStore(prefs, scope, true);
+
+          prefs.get = read;
+          clearSourceDraft(source, submitted);
+
+          const expected = { ...saved, sourceTab: submission.sourceTab };
+          assert.deepEqual(resolved.getState(), expected);
+          assert.deepEqual(sourceDraftStore(memoryPrefs(backing), scope, true).getState(), expected);
+        }
+      }
+    }
+  });
+}

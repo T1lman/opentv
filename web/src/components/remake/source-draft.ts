@@ -1,4 +1,6 @@
 import { createStore, type StoreApi } from 'zustand/vanilla';
+import type { AccountStatus } from '../../../../shared/types.ts';
+import { agentDraftScope, homeDraftKey } from '../../store/draftScope.ts';
 import type { Preferences } from '../../store/preferences.ts';
 
 export type SourceTab = 'link' | 'story' | 'upload';
@@ -10,161 +12,87 @@ interface SourceDraft {
   storyText: string;
 }
 
-type StoryField = 'storyTitle' | 'storyText';
-const SOURCE_DRAFT_KEYS = ['sourceTab', 'videoUrl', 'storyTitle', 'storyText'] as const;
-const STORY_FIELDS = ['storyTitle', 'storyText'] as const;
+type DraftStore = StoreApi<SourceDraft>;
+type DraftField = keyof SourceDraft;
 
-function emptyDraft(): SourceDraft {
-  return {
-    sourceTab: 'link',
-    videoUrl: '',
-    storyTitle: '',
-    storyText: '',
-  };
-}
-
-function readDraft(preferences: Preferences, key: string | undefined): { draft: SourceDraft; readFailed: boolean } {
-  if (!key) return { draft: emptyDraft(), readFailed: false };
-  let raw: string | null;
-  try {
-    raw = preferences.get(key);
-  } catch {
-    return { draft: emptyDraft(), readFailed: true };
-  }
+function parseDraft(raw: string | null): SourceDraft {
   let saved: Partial<SourceDraft> | null = null;
   try {
     saved = JSON.parse(raw ?? 'null');
   } catch { /* fail-open: Storage can contain an invalid draft. */ }
   const tab = saved?.sourceTab;
   return {
-    draft: {
-      sourceTab: tab === 'story' || tab === 'upload' ? tab : 'link',
-      videoUrl: typeof saved?.videoUrl === 'string' ? saved.videoUrl : '',
-      storyTitle: typeof saved?.storyTitle === 'string' ? saved.storyTitle : '',
-      storyText: typeof saved?.storyText === 'string' ? saved.storyText : '',
-    },
-    readFailed: false,
+    sourceTab: tab === 'story' || tab === 'upload' ? tab : 'link',
+    videoUrl: typeof saved?.videoUrl === 'string' ? saved.videoUrl : '',
+    storyTitle: typeof saved?.storyTitle === 'string' ? saved.storyTitle : '',
+    storyText: typeof saved?.storyText === 'string' ? saved.storyText : '',
   };
 }
 
 export const PENDING_SOURCE_SCOPE = 'pending';
+const PENDING_SLOT = 'memory.' + PENDING_SOURCE_SCOPE;
+
+// restoredTitle is the title that adoption showed in place of the untouched pending one.
+interface Adoption { target: DraftStore; restoredTitle?: string }
+
+// A store is tracked while its saved draft is unseen: before the account resolves,
+// or while storage reads fail. Only edited fields may then replace saved ones.
+interface Tracker {
+  key?: string;
+  edited: Set<DraftField>;
+  rawSet: DraftStore['setState'];
+  adoptions: Adoption[];
+}
 
 // Share the live draft across route mounts, including when storage is unavailable
 // or a pending analysis completes after the user has returned to the composer.
-const stores = new WeakMap<Preferences, Map<string, StoreApi<SourceDraft>>>();
-const editedPendingFields = new WeakMap<StoreApi<SourceDraft>, Set<keyof SourceDraft>>();
-const pendingRawSetState = new WeakMap<StoreApi<SourceDraft>, StoreApi<SourceDraft>['setState']>();
-const adoptedMeta = new WeakMap<StoreApi<SourceDraft>, { target: StoreApi<SourceDraft>; restored: Partial<SourceDraft> }>();
-const adoptedByTarget = new WeakMap<StoreApi<SourceDraft>, Set<StoreApi<SourceDraft>>>();
-const unreadStores = new WeakMap<StoreApi<SourceDraft>, {
-  key: string;
-  edited: Set<keyof SourceDraft>;
-  rawSetState: StoreApi<SourceDraft>['setState'];
-}>();
+const stores = new WeakMap<Preferences, Map<string, DraftStore>>();
+const trackers = new WeakMap<DraftStore, Tracker>();
+const adopted = new WeakMap<DraftStore, Adoption>();
 
-function restoreStoryFieldSet(target: Set<keyof SourceDraft>, snapshot: ReadonlySet<StoryField>) {
-  for (const field of STORY_FIELDS) {
-    if (snapshot.has(field)) target.add(field);
-    else target.delete(field);
-  }
-}
-
-export function snapshotStoryEdits(store: StoreApi<SourceDraft>): ReadonlySet<StoryField> | null {
-  const edited = pendingRawSetState.has(store) && !adoptedMeta.has(store)
-    ? editedPendingFields.get(store)
-    : unreadStores.get(store)?.edited;
-  if (!edited && !pendingRawSetState.has(store) && !unreadStores.has(store)) return null;
-  const snap = new Set<StoryField>();
-  for (const field of STORY_FIELDS) {
-    if (edited?.has(field)) snap.add(field);
-  }
-  return snap;
-}
-
-export function restoreStoryEdits(store: StoreApi<SourceDraft>, snapshot: ReadonlySet<StoryField> | null) {
-  if (snapshot === null) return;
-  if (pendingRawSetState.has(store) && !adoptedMeta.has(store)) {
-    let edited = editedPendingFields.get(store);
-    if (!edited) {
-      edited = new Set();
-      editedPendingFields.set(store, edited);
-    }
-    restoreStoryFieldSet(edited, snapshot);
-  } else {
-    const unread = unreadStores.get(store);
-    if (unread) restoreStoryFieldSet(unread.edited, snapshot);
-  }
-}
-
-export function undoStoryReplacement(
-  store: StoreApi<SourceDraft>,
-  before: { title: string; text: string },
-  snapshot: ReadonlySet<StoryField> | null,
-) {
-  const patch = { storyTitle: before.title, storyText: before.text };
-  if (snapshot !== null && pendingRawSetState.has(store) && !adoptedMeta.has(store)) {
-    restoreStoryEdits(store, snapshot);
-    pendingRawSetState.get(store)!(patch);
-    return;
-  }
-  const unread = unreadStores.get(store);
-  if (snapshot !== null && unread) {
-    restoreStoryEdits(store, snapshot);
-    unread.rawSetState(patch);
-    return;
-  }
-  store.setState(patch);
-}
-
-export function storyExampleUndo(store: StoreApi<SourceDraft>) {
-  return {
-    capture: () => snapshotStoryEdits(store),
-    restore: (snapshot: ReadonlySet<StoryField> | null, before: { title: string; text: string }) =>
-      undoStoryReplacement(store, before, snapshot),
+function trackEdits(store: DraftStore, key?: string) {
+  const rawSet = store.setState;
+  const edited = new Set<DraftField>();
+  trackers.set(store, { key, edited, rawSet, adoptions: [] });
+  store.setState = (partial: Parameters<typeof rawSet>[0]) => {
+    const patch = typeof partial === 'function' ? partial(store.getState()) : partial;
+    for (const field of Object.keys(patch) as DraftField[]) edited.add(field);
+    rawSet(patch);
   };
 }
 
-export function snapshotPendingEdits(store: StoreApi<SourceDraft>): ReadonlySet<keyof SourceDraft> | null {
-  return snapshotStoryEdits(store);
+function editedPatch(store: DraftStore, { edited }: Tracker): Partial<SourceDraft> {
+  return Object.fromEntries(Object.entries(store.getState()).filter(([field]) => edited.has(field as DraftField)));
 }
 
-export function restorePendingEdits(store: StoreApi<SourceDraft>, snapshot: ReadonlySet<keyof SourceDraft> | null) {
-  if (snapshot === null) return;
-  const storyOnly = new Set<StoryField>();
-  for (const field of STORY_FIELDS) {
-    if (snapshot.has(field)) storyOnly.add(field);
-  }
-  restoreStoryEdits(store, storyOnly);
-}
-
-function rehydrateUnreadStore(preferences: Preferences, store: StoreApi<SourceDraft>): boolean {
-  const unread = unreadStores.get(store);
-  if (!unread) return true;
-  const { draft: savedDraft, readFailed } = readDraft(preferences, unread.key);
-  if (readFailed) return false;
-  unreadStores.delete(store);
-  const current = store.getState();
-  const merged: SourceDraft = { ...savedDraft };
-  for (const k of unread.edited) {
-    merged[k] = current[k] as never;
-  }
-  // Refresh baseline restored fields for any pending stores adopted while storage was unreadable.
-  const pendingSet = adoptedByTarget.get(store);
-  if (pendingSet) {
-    for (const pending of pendingSet) {
-      const meta = adoptedMeta.get(pending);
-      if (!meta) continue;
-      for (const k of SOURCE_DRAFT_KEYS) {
-        if (!unread.edited.has(k) && k in meta.restored) {
-          meta.restored[k] = savedDraft[k] as never;
-        }
-      }
+function recoverSavedDraft(preferences: Preferences, store: DraftStore) {
+  const tracker = trackers.get(store);
+  if (!tracker?.key) return;
+  let saved: SourceDraft;
+  try {
+    saved = parseDraft(preferences.get(tracker.key));
+  } catch { return; /* fail-open: Keep tracking edits until storage can be read. */ }
+  trackers.delete(store);
+  if (!tracker.edited.has('storyTitle')) {
+    for (const adoption of tracker.adoptions) {
+      if (adoption.restoredTitle !== undefined) adoption.restoredTitle = saved.storyTitle;
     }
   }
-  unread.rawSetState(merged, true);
-  try { preferences.set(unread.key, JSON.stringify(merged)); }
-  catch { /* fail-open: Keep the in-memory draft when storage is full. */ }
-  return true;
+  // The store's subscriber persists the merged draft.
+  tracker.rawSet({ ...saved, ...editedPatch(store, tracker) });
+}
+
+export function storyExampleUndo(store: DraftStore) {
+  return {
+    capture: (): ReadonlySet<DraftField> => new Set(trackers.get(store)?.edited),
+    restore: (before: ReadonlySet<DraftField>, { title, text }: { title: string; text: string }) => {
+      const tracker = trackers.get(store);
+      for (const field of ['storyTitle', 'storyText'] as const) {
+        if (!before.has(field)) tracker?.edited.delete(field);
+      }
+      (tracker?.rawSet ?? store.setState)({ storyTitle: title, storyText: text });
+    },
+  };
 }
 
 export function sourceDraftStore(preferences: Preferences, scope: string, persist: boolean) {
@@ -173,170 +101,78 @@ export function sourceDraftStore(preferences: Preferences, scope: string, persis
     scopes = new Map();
     stores.set(preferences, scopes);
   }
-  const slot = scope === PENDING_SOURCE_SCOPE
-    ? 'memory.' + PENDING_SOURCE_SCOPE
-    : persist
-      ? 'homeDraft.adapt.' + scope
-      : 'memory.' + scope;
-  let pendingStore: StoreApi<SourceDraft> | undefined;
-  let pendingPatch: Partial<SourceDraft> | undefined;
-  let pendingEdited: Set<keyof SourceDraft> | undefined;
-  if (scope !== PENDING_SOURCE_SCOPE) {
-    const pendingSlot = 'memory.' + PENDING_SOURCE_SCOPE;
-    pendingStore = scopes.get(pendingSlot);
-    if (pendingStore) {
-      scopes.delete(pendingSlot);
-      pendingEdited = editedPendingFields.get(pendingStore);
-      if (pendingEdited && pendingEdited.size > 0) {
-        const state = pendingStore.getState();
-        pendingPatch = {};
-        for (const key of pendingEdited) {
-          pendingPatch[key] = state[key] as never;
-        }
-      }
-    }
-  }
+  const slot = persist ? 'homeDraft.adapt.' + scope : 'memory.' + scope;
   let store = scopes.get(slot);
   if (store) {
-    if (unreadStores.has(store)) rehydrateUnreadStore(preferences, store);
+    recoverSavedDraft(preferences, store);
   } else {
     // Both standalone and hosted preferences reserve homeDraft.* for scoped draft slots.
-    const key = scope !== PENDING_SOURCE_SCOPE && persist ? slot : undefined;
-    const { draft, readFailed } = readDraft(preferences, key);
-    store = createStore<SourceDraft>(() => draft);
-    scopes.set(slot, store);
-    if (scope === PENDING_SOURCE_SCOPE) {
-      const rawSetState = store.setState;
-      pendingRawSetState.set(store, rawSetState);
-      store.setState = ((partial, replace) => {
-        const patch = typeof partial === 'function' ? partial(store!.getState()) : partial;
-        rawSetState(partial, replace as never);
-        if (patch && typeof patch === 'object') {
-          let edited = editedPendingFields.get(store!);
-          if (!edited) {
-            edited = new Set();
-            editedPendingFields.set(store!, edited);
-          }
-          for (const k of Object.keys(patch) as (keyof SourceDraft)[]) {
-            if (patch[k] !== undefined) edited.add(k);
-          }
-        }
-      }) as typeof store.setState;
-    } else if (key && readFailed) {
-      const rawSetState = store.setState;
-      const unread = { key, edited: new Set<keyof SourceDraft>(), rawSetState };
-      unreadStores.set(store, unread);
-      store.setState = ((partial, replace) => {
-        const patch = typeof partial === 'function' ? partial(store!.getState()) : partial;
-        if (unreadStores.has(store!) && patch && typeof patch === 'object') {
-          for (const k of Object.keys(patch) as (keyof SourceDraft)[]) {
-            if (patch[k] !== undefined) unread.edited.add(k);
-          }
-        }
-        rawSetState(partial, replace as never);
-      }) as typeof store.setState;
-    }
-    store.subscribe(value => {
-      if (scope === PENDING_SOURCE_SCOPE) return;
-      if (unreadStores.has(store!)) {
-        rehydrateUnreadStore(preferences, store!);
-        return;
-      }
+    const key = persist ? slot : undefined;
+    let raw: string | null = null;
+    let unread = scope === PENDING_SOURCE_SCOPE;
+    try {
+      if (key) raw = preferences.get(key);
+    } catch { unread = true; /* fail-open: Storage can be disabled. */ }
+    const created = store = createStore<SourceDraft>(() => parseDraft(raw));
+    scopes.set(slot, created);
+    if (unread) trackEdits(created, key);
+    created.subscribe(value => {
+      if (trackers.has(created)) return recoverSavedDraft(preferences, created);
       try { if (key) preferences.set(key, JSON.stringify(value)); }
       catch { /* fail-open: Keep the in-memory draft when storage is full. */ }
     });
   }
-  if (pendingStore) {
-    const targetState = store.getState();
-    const restored: Partial<SourceDraft> = {};
-    for (const k of SOURCE_DRAFT_KEYS) {
-      if (!pendingEdited?.has(k)) {
-        restored[k] = targetState[k] as never;
-      }
-    }
-    adoptedMeta.set(pendingStore, { target: store, restored });
-    let pendingSet = adoptedByTarget.get(store);
-    if (!pendingSet) {
-      pendingSet = new Set();
-      adoptedByTarget.set(store, pendingSet);
-    }
-    pendingSet.add(pendingStore);
+  const pending = scopes.get(PENDING_SLOT);
+  const tracker = pending && trackers.get(pending);
+  if (tracker && pending !== store) {
+    scopes.delete(PENDING_SLOT);
+    trackers.delete(pending);
+    const adoption: Adoption = {
+      target: store,
+      restoredTitle: tracker.edited.has('storyTitle') ? undefined : store.getState().storyTitle,
+    };
+    adopted.set(pending, adoption);
+    trackers.get(store)?.adoptions.push(adoption);
+    if (tracker.edited.size) store.setState(editedPatch(pending, tracker));
   }
-  if (pendingPatch) store.setState(pendingPatch);
   return store;
 }
 
-export function adoptPendingSourceDraft(preferences: Preferences, scope: string, persist: boolean) {
-  if (scope === PENDING_SOURCE_SCOPE) return;
-  const scopes = stores.get(preferences);
-  if (!scopes?.has('memory.' + PENDING_SOURCE_SCOPE)) return;
-  sourceDraftStore(preferences, scope, persist);
-}
-
-function clearWithTracking(
-  current: SourceDraft,
-  submitted: SourceDraft,
-  rawSet: StoreApi<SourceDraft>['setState'],
-  edited: Set<keyof SourceDraft> | undefined,
-  restored?: Partial<SourceDraft>,
+// Bind a pending draft to the first resolved account, even if the composer has unmounted
+// by then. Subscribing from here keeps this module out of the startup bundle.
+export function accountSourceDraftStore(
+  preferences: Preferences,
+  account: AccountStatus | null,
+  app: Pick<StoreApi<{ accountStatus: AccountStatus | null }>, 'subscribe'>,
 ) {
-  switch (submitted.sourceTab) {
-    case 'link':
-      if (current.videoUrl === submitted.videoUrl) {
-        rawSet({ videoUrl: '' });
-        edited?.delete('videoUrl');
-      }
-      break;
-    case 'story':
-      if (current.storyTitle === submitted.storyTitle && current.storyText === submitted.storyText) {
-        rawSet({ storyTitle: '', storyText: '' });
-        edited?.delete('storyTitle');
-        edited?.delete('storyText');
-      } else if (
-        restored &&
-        'storyTitle' in restored &&
-        submitted.storyTitle === '' &&
-        current.storyTitle === restored.storyTitle &&
-        current.storyText === submitted.storyText
-      ) {
-        rawSet({ storyText: '' });
-        edited?.delete('storyText');
-      }
-      break;
+  if (account) return sourceDraftStore(preferences, agentDraftScope(account), Boolean(homeDraftKey(account)));
+  const subscribed = stores.get(preferences)?.has(PENDING_SLOT);
+  const pending = sourceDraftStore(preferences, PENDING_SOURCE_SCOPE, false);
+  if (!subscribed) {
+    const stop = app.subscribe(({ accountStatus }) => {
+      if (!accountStatus) return;
+      stop();
+      if (trackers.has(pending)) accountSourceDraftStore(preferences, accountStatus, app);
+    });
   }
+  return pending;
 }
 
 // A late success must not discard edits made while the request was in flight.
-export function clearSourceDraft(store: StoreApi<SourceDraft>, submitted: SourceDraft) {
-  const meta = adoptedMeta.get(store);
-  const rawPendingSet = pendingRawSetState.get(store);
-  if (!meta && rawPendingSet) {
-    clearWithTracking(store.getState(), submitted, rawPendingSet, editedPendingFields.get(store));
-    return;
-  }
-  const target = meta?.target ?? store;
-  const unread = unreadStores.get(target);
-  if (unread) {
-    clearWithTracking(target.getState(), submitted, unread.rawSetState, unread.edited, meta?.restored);
-    return;
-  }
+export function clearSourceDraft(store: DraftStore, submitted: SourceDraft) {
+  const adoption = adopted.get(store);
+  const target = adoption?.target ?? store;
   const current = target.getState();
-  switch (submitted.sourceTab) {
-    case 'link':
-      if (current.videoUrl === submitted.videoUrl) target.setState({ videoUrl: '' });
-      break;
-    case 'story':
-      if (current.storyTitle === submitted.storyTitle && current.storyText === submitted.storyText) {
-        target.setState({ storyTitle: '', storyText: '' });
-      } else if (
-        meta &&
-        'storyTitle' in meta.restored &&
-        submitted.storyTitle === '' &&
-        current.storyTitle === meta.restored.storyTitle &&
-        current.storyText === submitted.storyText
-      ) {
-        target.setState({ storyText: '' });
-      }
-      break;
-  }
+  let cleared: Partial<SourceDraft>;
+  if (submitted.sourceTab === 'link' && current.videoUrl === submitted.videoUrl) {
+    cleared = { videoUrl: '' };
+  } else if (submitted.sourceTab === 'story' && current.storyText === submitted.storyText) {
+    if (current.storyTitle === submitted.storyTitle) cleared = { storyTitle: '', storyText: '' };
+    else if (!submitted.storyTitle && current.storyTitle === adoption?.restoredTitle) cleared = { storyText: '' };
+    else return;
+  } else return;
+  // Untrack first: writing can recover the saved draft synchronously.
+  const tracker = trackers.get(target);
+  for (const field of Object.keys(cleared) as DraftField[]) tracker?.edited.delete(field);
+  (tracker?.rawSet ?? target.setState)(cleared);
 }

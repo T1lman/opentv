@@ -19,7 +19,7 @@ import { useSyncExternalStore } from 'react';
 import type { Preferences } from './preferences';
 import type { CreateProjectInput } from './createProject';
 import type { StartupHomePrompt } from '../components/home/homePrompt';
-import { agentDraftScope, homeDraftKey } from './draftScope';
+import { agentDraftScope } from './draftScope';
 import { createUiPreferencesSync } from './uiPreferencesSync';
 import { createStore, useStore, type StoreApi } from 'zustand';
 import { hasConnectionContent, markConnectionChanges, reconnectScriptShots } from './canvasRegeneration';
@@ -32,12 +32,16 @@ import { canvasUpdate, nodeSelectionChange, rememberCanvasBase } from './canvasB
 import { groupHistory, historyEdit, remainingHistory, type CanvasHistorySnapshot } from './canvasHistory';
 import type { replayHistory } from './reconcileCanvas';
 import { canvasSaves as standaloneSaves, createCanvasSaves } from './canvasSaves';
-import { isSessionSnapshotStale, resolveLegacyCanvasId, sessionBelongsToCanvas, summarizeAgentSession } from '@shared/agent-session-utils';
+import {
+  isSessionSnapshotStale,
+  resolveLegacyCanvasId,
+  sessionBelongsToCanvas,
+  summarizeAgentSession,
+} from '@shared/agent-session-utils';
 import { normalizeAgentId, selectableAgents, selectCliModels } from '@shared/agent-selection';
 import type { WorkflowScope } from '@shared/workflow-scope';
 import type { planCheckout } from './checkout-refresh';
 import { accountAccessChanged, accountUpdate, loginPollUpdates } from './account-update';
-import { adoptPendingSourceDraft } from '../components/remake/source-draft';
 import { LOGIN_CHANGE_KEY, createLoginFallback, checkBrowserLoginOnce, loginFailure, loginOutcome, loginTimeLeft, pollBrowserLogin, shareLogin } from './login-poll';
 declare const __OPENTV_MOUNTED__: boolean;
 const mountedBuild = typeof __OPENTV_MOUNTED__ !== 'undefined' && __OPENTV_MOUNTED__;
@@ -4852,7 +4856,6 @@ function createAppStore(
     }
     const before = previous.accountStatus;
     const next = state.accountStatus;
-    if (before === null && next !== null) adoptPendingSourceDraft(state.preferences, agentDraftScope(next), Boolean(homeDraftKey(next)));
     if (!mountedBuild && !next && state.startupDraftScope && !previous.startupDraftScope) state.startupHomePrompt.save?.(state.startupDraftScope);
     // Any first signed-out result takes the text. The same update may already have replaced the prompt.
     if (!before && next && !next.signedIn) previous.startupHomePrompt.save?.(next);
