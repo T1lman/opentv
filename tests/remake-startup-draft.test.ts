@@ -5,6 +5,8 @@ import {
   adoptPendingSourceDraft,
   clearSourceDraft,
   PENDING_SOURCE_SCOPE,
+  restorePendingEdits,
+  snapshotPendingEdits,
   sourceDraftStore,
 } from '../web/src/components/remake/source-draft.ts';
 import type { Preferences } from '../web/src/store/preferences.ts';
@@ -234,4 +236,176 @@ test('confirmed local scope stays separate and clearSourceDraft keeps in-flight 
   local.setState({ storyText: 'Edited while in flight' });
   clearSourceDraft(local, submitted);
   assert.equal(local.getState().storyText, 'Edited while in flight');
+});
+
+test('undoing a startup example preserves saved story while intentional clear still persists', () => {
+  const longBody = 'A'.repeat(15_000);
+  for (const scope of ['["user-1","ws-1"]', 'local']) {
+    const backing = new Map<string, string>([
+      ['homeDraft.adapt.' + scope, JSON.stringify({
+        sourceTab: 'story',
+        videoUrl: 'https://example.com/saved.mp4',
+        storyTitle: 'Saved Title',
+        storyText: longBody,
+      })],
+    ]);
+    const prefs = memoryPrefs(backing);
+    const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+    const before = snapshotPendingEdits(pending);
+    pending.setState({ storyTitle: 'Example Title', storyText: 'Example Body' });
+    // Undo restores the empty fields and previous pending edit tracking.
+    pending.setState({ storyTitle: '', storyText: '' });
+    restorePendingEdits(pending, before);
+
+    sourceDraftStore(prefs, scope, true);
+    const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+    assert.deepEqual(reopened.getState(), {
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Saved Title',
+      storyText: longBody,
+    });
+
+    // Intentional clear without undo still clears and persists.
+    const prefs2 = memoryPrefs(backing);
+    const pending2 = sourceDraftStore(prefs2, PENDING_SOURCE_SCOPE, false);
+    pending2.setState({ storyTitle: '', storyText: '' });
+    sourceDraftStore(prefs2, scope, true);
+    const reopened2 = sourceDraftStore(memoryPrefs(backing), scope, true);
+    assert.equal(reopened2.getState().storyTitle, '');
+    assert.equal(reopened2.getState().storyText, '');
+    assert.equal(reopened2.getState().videoUrl, 'https://example.com/saved.mp4');
+  }
+});
+
+test('temporary storage read failure defers persistence and merges pending edits on retry', () => {
+  const longBody = 'B'.repeat(15_000);
+  const scope = '["user-1","ws-1"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scope, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Saved Title',
+      storyText: longBody,
+    })],
+  ]);
+
+  let failReads = true;
+  const flakyPrefs: Preferences = {
+    get: (key: string) => {
+      if (failReads) throw new Error('temporary storage error');
+      return backing.get(key) ?? null;
+    },
+    set: (key: string, value: string) => { backing.set(key, value); },
+    remove: (key: string) => { backing.delete(key); },
+  } as Preferences;
+
+  const store = sourceDraftStore(flakyPrefs, scope, true);
+  // While reads still fail, changing tab must not overwrite saved data.
+  store.setState({ sourceTab: 'upload' });
+  const untouched = sourceDraftStore(memoryPrefs(backing), scope, true);
+  assert.deepEqual(untouched.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/saved.mp4',
+    storyTitle: 'Saved Title',
+    storyText: longBody,
+  });
+
+  // Once storage recovers, retrying applies the user's pending tab change and keeps untouched fields.
+  failReads = false;
+  const recovered = sourceDraftStore(flakyPrefs, scope, true);
+  assert.deepEqual(recovered.getState(), {
+    sourceTab: 'upload',
+    videoUrl: 'https://example.com/saved.mp4',
+    storyTitle: 'Saved Title',
+    storyText: longBody,
+  });
+  const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+  assert.deepEqual(reopened.getState(), recovered.getState());
+});
+
+test('early analysis completion before account resolution leaves unseen saved draft intact', () => {
+  const longBody = 'C'.repeat(15_000);
+  for (const scope of ['["user-1","ws-1"]', 'local']) {
+    for (const storyTitle of ['', 'Startup Title']) {
+      const backing = new Map<string, string>([
+        ['homeDraft.adapt.' + scope, JSON.stringify({
+          sourceTab: 'story',
+          videoUrl: 'https://example.com/saved.mp4',
+          storyTitle: 'Saved Title',
+          storyText: longBody,
+        })],
+      ]);
+      const prefs = memoryPrefs(backing);
+      const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+      pending.setState({ sourceTab: 'story', storyTitle, storyText: 'Draft submitted early' });
+      const submitted = { ...pending.getState() };
+
+      // Analysis finishes while still on the pending store (before account resolves).
+      clearSourceDraft(pending, submitted);
+
+      // Account resolves afterward -> saved title and body must remain intact.
+      sourceDraftStore(prefs, scope, true);
+      const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+      assert.deepEqual(reopened.getState(), {
+        sourceTab: 'story',
+        videoUrl: 'https://example.com/saved.mp4',
+        storyTitle: 'Saved Title',
+        storyText: longBody,
+      });
+    }
+  }
+});
+
+test('untitled startup submission clears body while preserving restored title on mid-flight resolution', () => {
+  const scope = '["user-1","ws-1"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scope, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Restored Title',
+      storyText: 'Old body',
+    })],
+  ]);
+  const prefs = memoryPrefs(backing);
+  const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+  pending.setState({ sourceTab: 'story', storyText: 'Untitled submitted body' });
+  const submitted = { ...pending.getState() };
+
+  // Account resolves mid-analysis, restoring storyTitle while keeping submitted storyText.
+  const resolved = sourceDraftStore(prefs, scope, true);
+  assert.equal(resolved.getState().storyTitle, 'Restored Title');
+  assert.equal(resolved.getState().storyText, 'Untitled submitted body');
+
+  clearSourceDraft(pending, submitted);
+  const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+  assert.deepEqual(reopened.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/saved.mp4',
+    storyTitle: 'Restored Title',
+    storyText: '',
+  });
+});
+
+test('untitled startup submission keeps user edits made to restored title or body in flight', () => {
+  const scope = '["user-1","ws-1"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scope, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: '',
+      storyTitle: 'Restored Title',
+      storyText: '',
+    })],
+  ]);
+  const prefs = memoryPrefs(backing);
+  const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+  pending.setState({ sourceTab: 'story', storyText: 'Submitted body' });
+  const submitted = { ...pending.getState() };
+
+  const resolved = sourceDraftStore(prefs, scope, true);
+  resolved.setState({ storyTitle: 'Edited Title' });
+
+  clearSourceDraft(pending, submitted);
+  assert.equal(resolved.getState().storyTitle, 'Edited Title');
+  assert.equal(resolved.getState().storyText, 'Submitted body');
 });
