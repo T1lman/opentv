@@ -31,12 +31,7 @@ import { canvasUpdate, nodeSelectionChange, rememberCanvasBase } from './canvasB
 import { groupHistory, historyEdit, remainingHistory, type CanvasHistorySnapshot } from './canvasHistory';
 import type { replayHistory } from './reconcileCanvas';
 import { canvasSaves as standaloneSaves, createCanvasSaves } from './canvasSaves';
-import {
-  isSessionSnapshotStale,
-  resolveLegacyCanvasId,
-  sessionBelongsToCanvas,
-  summarizeAgentSession,
-} from '@shared/agent-session-utils';
+import { isSessionSnapshotStale, resolveLegacyCanvasId, sessionBelongsToCanvas, summarizeAgentSession } from '@shared/agent-session-utils';
 import { defaultAgentId, normalizeAgentId, selectableAgents, selectCliModels } from '@shared/agent-selection';
 import type { WorkflowScope } from '@shared/workflow-scope';
 import type { planCheckout } from './checkout-refresh';
@@ -4874,9 +4869,7 @@ function createAppStore(
     }
     const before = previous.accountStatus;
     const next = state.accountStatus;
-    if (before === null && next !== null) {
-      adoptPendingSourceDraft(state.preferences, agentDraftScope(next), Boolean(homeDraftKey(next)));
-    }
+    if (before === null && next !== null) adoptPendingSourceDraft(state.preferences, agentDraftScope(next), Boolean(homeDraftKey(next)));
     if (!mountedBuild && !next && state.startupDraftScope && !previous.startupDraftScope) state.startupHomePrompt.save?.(state.startupDraftScope);
     // Any first signed-out result takes the text. The same update may already have replaced the prompt.
     if (!before && next && !next.signedIn) previous.startupHomePrompt.save?.(next);

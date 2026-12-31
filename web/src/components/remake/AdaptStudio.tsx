@@ -63,14 +63,7 @@ import { isApiMounted } from '../../api/transport';
 import { useLinkPreview } from './useLinkPreview';
 import { extractFirstUrl, storyLimits, validateVideo } from './adapt-input';
 import { agentDraftScope, homeDraftKey, useAppStore } from '../../store/useAppStore';
-import {
-  clearSourceDraft,
-  PENDING_SOURCE_SCOPE,
-  restorePendingEdits,
-  snapshotPendingEdits,
-  sourceDraftStore,
-  type SourceTab,
-} from './source-draft';
+import { clearSourceDraft, PENDING_SOURCE_SCOPE, sourceDraftStore, storyExampleUndo, type SourceTab } from './source-draft';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { defaultProjectCover } from '../home/CardCover';
 import { StoryExamples } from './StoryExamples';
@@ -1272,15 +1265,8 @@ export function AdaptStudio() {
     draftStore.setState(change);
     setAnalyzeError(null);
   };
-  const example = useExampleReplacement(
-    draftStore,
-    { title: storyTitle, text: storyText },
-    next => editSource({ storyTitle: next.title, storyText: next.text }),
-    {
-      capture: () => snapshotPendingEdits(draftStore),
-      restore: snapshot => restorePendingEdits(draftStore, snapshot),
-    },
-  );
+  const example = useExampleReplacement(draftStore, { title: storyTitle, text: storyText },
+    next => editSource({ storyTitle: next.title, storyText: next.text }), storyExampleUndo(draftStore));
   const changeSource = (tab: SourceTab) => {
     pasted.current = null;
     editSource({ sourceTab: tab });

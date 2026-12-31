@@ -8,6 +8,7 @@ import {
   restorePendingEdits,
   snapshotPendingEdits,
   sourceDraftStore,
+  storyExampleUndo,
 } from '../web/src/components/remake/source-draft.ts';
 import type { Preferences } from '../web/src/store/preferences.ts';
 
@@ -408,4 +409,158 @@ test('untitled startup submission keeps user edits made to restored title or bod
   clearSourceDraft(pending, submitted);
   assert.equal(resolved.getState().storyTitle, 'Edited Title');
   assert.equal(resolved.getState().storyText, 'Submitted body');
+});
+
+test('analysis finishing during storage outage preserves unseen saved story after recovery', () => {
+  const longBody = 'D'.repeat(15_000);
+  for (const scope of ['["user-1","ws-1"]', 'local']) {
+    const backing = new Map<string, string>([
+      ['homeDraft.adapt.' + scope, JSON.stringify({
+        sourceTab: 'story',
+        videoUrl: 'https://example.com/saved.mp4',
+        storyTitle: 'Saved Title',
+        storyText: longBody,
+      })],
+    ]);
+    let failReads = true;
+    const flakyPrefs: Preferences = {
+      get: (key: string) => {
+        if (failReads) throw new Error('storage outage');
+        return backing.get(key) ?? null;
+      },
+      set: (key: string, value: string) => { backing.set(key, value); },
+      remove: (key: string) => { backing.delete(key); },
+    } as Preferences;
+
+    const pending = sourceDraftStore(flakyPrefs, PENDING_SOURCE_SCOPE, false);
+    pending.setState({ sourceTab: 'story', storyText: 'Startup untitled body' });
+    const submitted = { ...pending.getState() };
+
+    // Account resolves while storage reads fail.
+    sourceDraftStore(flakyPrefs, scope, true);
+    // Analysis completes before storage access recovers.
+    clearSourceDraft(pending, submitted);
+
+    // Storage recovers and user reopens -> saved title and body survive.
+    failReads = false;
+    sourceDraftStore(flakyPrefs, scope, true);
+    const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+    assert.deepEqual(reopened.getState(), {
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Saved Title',
+      storyText: longBody,
+    });
+  }
+});
+
+test('undoing an example during storage outage preserves saved story in both scopes', () => {
+  const longBody = 'E'.repeat(15_000);
+  for (const scope of ['["user-1","ws-1"]', 'local']) {
+    const backing = new Map<string, string>([
+      ['homeDraft.adapt.' + scope, JSON.stringify({
+        sourceTab: 'story',
+        videoUrl: 'https://example.com/saved.mp4',
+        storyTitle: 'Saved Title',
+        storyText: longBody,
+      })],
+    ]);
+    let failReads = true;
+    const flakyPrefs: Preferences = {
+      get: (key: string) => {
+        if (failReads) throw new Error('storage outage');
+        return backing.get(key) ?? null;
+      },
+      set: (key: string, value: string) => { backing.set(key, value); },
+      remove: (key: string) => { backing.delete(key); },
+    } as Preferences;
+
+    const resolved = sourceDraftStore(flakyPrefs, scope, true);
+    const undoMeta = storyExampleUndo(resolved);
+    const beforeMeta = undoMeta.capture();
+    const before = { title: resolved.getState().storyTitle, text: resolved.getState().storyText };
+    resolved.setState({ storyTitle: 'Example Title', storyText: 'Example Body' });
+    undoMeta.restore(beforeMeta, before);
+
+    failReads = false;
+    sourceDraftStore(flakyPrefs, scope, true);
+    const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+    assert.deepEqual(reopened.getState(), {
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Saved Title',
+      storyText: longBody,
+    });
+  }
+});
+
+test('intervening link URL edit survives story example undo', () => {
+  const scope = '["user-1","ws-1"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scope, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/old.mp4',
+      storyTitle: 'Saved Title',
+      storyText: 'Saved Body',
+    })],
+  ]);
+  const prefs = memoryPrefs(backing);
+  const pending = sourceDraftStore(prefs, PENDING_SOURCE_SCOPE, false);
+  const undoMeta = storyExampleUndo(pending);
+  const beforeMeta = undoMeta.capture();
+  const before = { title: pending.getState().storyTitle, text: pending.getState().storyText };
+  pending.setState({ storyTitle: 'Example Title', storyText: 'Example Body' });
+  pending.setState({ sourceTab: 'link', videoUrl: 'https://example.com/new.mp4' });
+  pending.setState({ sourceTab: 'story' });
+  undoMeta.restore(beforeMeta, before);
+
+  sourceDraftStore(prefs, scope, true);
+  const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+  assert.deepEqual(reopened.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/new.mp4',
+    storyTitle: 'Saved Title',
+    storyText: 'Saved Body',
+  });
+});
+
+test('untitled submission clears body after storage recovery while preserving restored title', () => {
+  const scope = '["user-1","ws-1"]';
+  const backing = new Map<string, string>([
+    ['homeDraft.adapt.' + scope, JSON.stringify({
+      sourceTab: 'story',
+      videoUrl: 'https://example.com/saved.mp4',
+      storyTitle: 'Restored Title',
+      storyText: '',
+    })],
+  ]);
+  let failOnce = true;
+  const flakyPrefs: Preferences = {
+    get: (key: string) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient outage');
+      }
+      return backing.get(key) ?? null;
+    },
+    set: (key: string, value: string) => { backing.set(key, value); },
+    remove: (key: string) => { backing.delete(key); },
+  } as Preferences;
+
+  const pending = sourceDraftStore(flakyPrefs, PENDING_SOURCE_SCOPE, false);
+  pending.setState({ sourceTab: 'story', storyText: 'Untitled body' });
+  const submitted = { ...pending.getState() };
+
+  // First read fails during resolution, subsequent read succeeds and recovers baseline.
+  const resolved = sourceDraftStore(flakyPrefs, scope, true);
+  resolved.setState({ sourceTab: 'story' });
+  clearSourceDraft(pending, submitted);
+
+  const reopened = sourceDraftStore(memoryPrefs(backing), scope, true);
+  assert.deepEqual(reopened.getState(), {
+    sourceTab: 'story',
+    videoUrl: 'https://example.com/saved.mp4',
+    storyTitle: 'Restored Title',
+    storyText: '',
+  });
 });

@@ -12,7 +12,7 @@ export function useExampleReplacement<M = undefined>(
   scope: unknown,
   value: Draft,
   write: (draft: Draft) => void,
-  meta?: { capture: () => M; restore: (snapshot: M) => void },
+  meta?: { capture: () => M; restore: (snapshot: M, before: Draft) => void },
 ) {
   const [entry, setEntry] = useState<{
     scope: unknown; before: Draft; beforeMeta?: M; after: Draft; appended: boolean; edited?: Draft;
@@ -25,8 +25,8 @@ export function useExampleReplacement<M = undefined>(
   const current = entry?.scope === scope && entry && same(value, entry.after) ? entry : null;
   const undo = () => {
     if (!current) return;
-    write(current.before);
-    if (meta && current.beforeMeta !== undefined) meta.restore(current.beforeMeta);
+    if (meta && current.beforeMeta !== undefined) meta.restore(current.beforeMeta, current.before);
+    else write(current.before);
     setEntry(null);
   };
   return {

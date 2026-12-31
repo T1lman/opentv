@@ -10,7 +10,9 @@ interface SourceDraft {
   storyText: string;
 }
 
+type StoryField = 'storyTitle' | 'storyText';
 const SOURCE_DRAFT_KEYS = ['sourceTab', 'videoUrl', 'storyTitle', 'storyText'] as const;
+const STORY_FIELDS = ['storyTitle', 'storyText'] as const;
 
 function emptyDraft(): SourceDraft {
   return {
@@ -53,20 +55,86 @@ const stores = new WeakMap<Preferences, Map<string, StoreApi<SourceDraft>>>();
 const editedPendingFields = new WeakMap<StoreApi<SourceDraft>, Set<keyof SourceDraft>>();
 const pendingRawSetState = new WeakMap<StoreApi<SourceDraft>, StoreApi<SourceDraft>['setState']>();
 const adoptedMeta = new WeakMap<StoreApi<SourceDraft>, { target: StoreApi<SourceDraft>; restored: Partial<SourceDraft> }>();
+const adoptedByTarget = new WeakMap<StoreApi<SourceDraft>, Set<StoreApi<SourceDraft>>>();
 const unreadStores = new WeakMap<StoreApi<SourceDraft>, {
   key: string;
   edited: Set<keyof SourceDraft>;
   rawSetState: StoreApi<SourceDraft>['setState'];
 }>();
 
+function restoreStoryFieldSet(target: Set<keyof SourceDraft>, snapshot: ReadonlySet<StoryField>) {
+  for (const field of STORY_FIELDS) {
+    if (snapshot.has(field)) target.add(field);
+    else target.delete(field);
+  }
+}
+
+export function snapshotStoryEdits(store: StoreApi<SourceDraft>): ReadonlySet<StoryField> | null {
+  const edited = pendingRawSetState.has(store) && !adoptedMeta.has(store)
+    ? editedPendingFields.get(store)
+    : unreadStores.get(store)?.edited;
+  if (!edited && !pendingRawSetState.has(store) && !unreadStores.has(store)) return null;
+  const snap = new Set<StoryField>();
+  for (const field of STORY_FIELDS) {
+    if (edited?.has(field)) snap.add(field);
+  }
+  return snap;
+}
+
+export function restoreStoryEdits(store: StoreApi<SourceDraft>, snapshot: ReadonlySet<StoryField> | null) {
+  if (snapshot === null) return;
+  if (pendingRawSetState.has(store) && !adoptedMeta.has(store)) {
+    let edited = editedPendingFields.get(store);
+    if (!edited) {
+      edited = new Set();
+      editedPendingFields.set(store, edited);
+    }
+    restoreStoryFieldSet(edited, snapshot);
+  } else {
+    const unread = unreadStores.get(store);
+    if (unread) restoreStoryFieldSet(unread.edited, snapshot);
+  }
+}
+
+export function undoStoryReplacement(
+  store: StoreApi<SourceDraft>,
+  before: { title: string; text: string },
+  snapshot: ReadonlySet<StoryField> | null,
+) {
+  const patch = { storyTitle: before.title, storyText: before.text };
+  if (snapshot !== null && pendingRawSetState.has(store) && !adoptedMeta.has(store)) {
+    restoreStoryEdits(store, snapshot);
+    pendingRawSetState.get(store)!(patch);
+    return;
+  }
+  const unread = unreadStores.get(store);
+  if (snapshot !== null && unread) {
+    restoreStoryEdits(store, snapshot);
+    unread.rawSetState(patch);
+    return;
+  }
+  store.setState(patch);
+}
+
+export function storyExampleUndo(store: StoreApi<SourceDraft>) {
+  return {
+    capture: () => snapshotStoryEdits(store),
+    restore: (snapshot: ReadonlySet<StoryField> | null, before: { title: string; text: string }) =>
+      undoStoryReplacement(store, before, snapshot),
+  };
+}
+
 export function snapshotPendingEdits(store: StoreApi<SourceDraft>): ReadonlySet<keyof SourceDraft> | null {
-  return pendingRawSetState.has(store) ? new Set(editedPendingFields.get(store) ?? []) : null;
+  return snapshotStoryEdits(store);
 }
 
 export function restorePendingEdits(store: StoreApi<SourceDraft>, snapshot: ReadonlySet<keyof SourceDraft> | null) {
-  if (snapshot !== null && pendingRawSetState.has(store) && !adoptedMeta.has(store)) {
-    editedPendingFields.set(store, new Set(snapshot));
+  if (snapshot === null) return;
+  const storyOnly = new Set<StoryField>();
+  for (const field of STORY_FIELDS) {
+    if (snapshot.has(field)) storyOnly.add(field);
   }
+  restoreStoryEdits(store, storyOnly);
 }
 
 function rehydrateUnreadStore(preferences: Preferences, store: StoreApi<SourceDraft>): boolean {
@@ -79,6 +147,19 @@ function rehydrateUnreadStore(preferences: Preferences, store: StoreApi<SourceDr
   const merged: SourceDraft = { ...savedDraft };
   for (const k of unread.edited) {
     merged[k] = current[k] as never;
+  }
+  // Refresh baseline restored fields for any pending stores adopted while storage was unreadable.
+  const pendingSet = adoptedByTarget.get(store);
+  if (pendingSet) {
+    for (const pending of pendingSet) {
+      const meta = adoptedMeta.get(pending);
+      if (!meta) continue;
+      for (const k of SOURCE_DRAFT_KEYS) {
+        if (!unread.edited.has(k) && k in meta.restored) {
+          meta.restored[k] = savedDraft[k] as never;
+        }
+      }
+    }
   }
   unread.rawSetState(merged, true);
   try { preferences.set(unread.key, JSON.stringify(merged)); }
@@ -174,6 +255,12 @@ export function sourceDraftStore(preferences: Preferences, scope: string, persis
       }
     }
     adoptedMeta.set(pendingStore, { target: store, restored });
+    let pendingSet = adoptedByTarget.get(store);
+    if (!pendingSet) {
+      pendingSet = new Set();
+      adoptedByTarget.set(store, pendingSet);
+    }
+    pendingSet.add(pendingStore);
   }
   if (pendingPatch) store.setState(pendingPatch);
   return store;
@@ -186,31 +273,53 @@ export function adoptPendingSourceDraft(preferences: Preferences, scope: string,
   sourceDraftStore(preferences, scope, persist);
 }
 
+function clearWithTracking(
+  current: SourceDraft,
+  submitted: SourceDraft,
+  rawSet: StoreApi<SourceDraft>['setState'],
+  edited: Set<keyof SourceDraft> | undefined,
+  restored?: Partial<SourceDraft>,
+) {
+  switch (submitted.sourceTab) {
+    case 'link':
+      if (current.videoUrl === submitted.videoUrl) {
+        rawSet({ videoUrl: '' });
+        edited?.delete('videoUrl');
+      }
+      break;
+    case 'story':
+      if (current.storyTitle === submitted.storyTitle && current.storyText === submitted.storyText) {
+        rawSet({ storyTitle: '', storyText: '' });
+        edited?.delete('storyTitle');
+        edited?.delete('storyText');
+      } else if (
+        restored &&
+        'storyTitle' in restored &&
+        submitted.storyTitle === '' &&
+        current.storyTitle === restored.storyTitle &&
+        current.storyText === submitted.storyText
+      ) {
+        rawSet({ storyText: '' });
+        edited?.delete('storyText');
+      }
+      break;
+  }
+}
+
 // A late success must not discard edits made while the request was in flight.
 export function clearSourceDraft(store: StoreApi<SourceDraft>, submitted: SourceDraft) {
   const meta = adoptedMeta.get(store);
-  const rawSetState = pendingRawSetState.get(store);
-  if (!meta && rawSetState) {
-    const current = store.getState();
-    const edited = editedPendingFields.get(store);
-    switch (submitted.sourceTab) {
-      case 'link':
-        if (current.videoUrl === submitted.videoUrl) {
-          rawSetState({ videoUrl: '' });
-          edited?.delete('videoUrl');
-        }
-        break;
-      case 'story':
-        if (current.storyTitle === submitted.storyTitle && current.storyText === submitted.storyText) {
-          rawSetState({ storyTitle: '', storyText: '' });
-          edited?.delete('storyTitle');
-          edited?.delete('storyText');
-        }
-        break;
-    }
+  const rawPendingSet = pendingRawSetState.get(store);
+  if (!meta && rawPendingSet) {
+    clearWithTracking(store.getState(), submitted, rawPendingSet, editedPendingFields.get(store));
     return;
   }
   const target = meta?.target ?? store;
+  const unread = unreadStores.get(target);
+  if (unread) {
+    clearWithTracking(target.getState(), submitted, unread.rawSetState, unread.edited, meta?.restored);
+    return;
+  }
   const current = target.getState();
   switch (submitted.sourceTab) {
     case 'link':
